@@ -216,12 +216,25 @@ describe("segmentParagraph — run qualification (text anywhere inside the run)"
         // Appended through the DOM: the HTML parser would close the <p> at a
         // nested <div>.
         const chips = document.createElement("x-chips");
-        chips.innerHTML = "<div><button>B12.io</button></div>";
         p.appendChild(chips);
-        const scan = segmentParagraph(p);
-        expect(scan.units).toHaveLength(1);
-        expect(scan.units[0].nodes).toEqual(Array.from(p.childNodes).filter(n => n !== chips));
-        expect(scan.descendChildren).toEqual([chips]);
+        // The chip as Gemini actually styles it: the block-tagged <div> is an
+        // `inline-flex` atomic box with no chrome of its own, the chrome sits
+        // on the <button> inside. A fixture without that CSS (a plain block
+        // <div>) is what let this regress unnoticed once atomic boxes started
+        // being rejected by the boundary walk — kept as the second shape.
+        for (const chip of [
+            '   <x-chip><div style="display:inline-flex">' +
+                '<button style="display:flex;padding:2px 6px;background-color:#171717">' +
+                '<div style="display:flex"><span style="display:block">Dataiku</span></div>' +
+                "</button></div></x-chip>",
+            "<div><button>B12.io</button></div>",
+        ]) {
+            chips.innerHTML = chip;
+            const scan = segmentParagraph(p);
+            expect(scan.units, chip).toHaveLength(1);
+            expect(scan.units[0].nodes, chip).toEqual(Array.from(p.childNodes).filter(n => n !== chips));
+            expect(scan.descendChildren, chip).toEqual([chips]);
+        }
     });
 
     it("an empty shell does not count toward the two mergeable elements", () => {
@@ -607,6 +620,42 @@ describe("isSegmentBoundary — tag-level probe gated by a computed-style rechec
         );
         expect(isSegmentBoundary(span)).toBe(true);
     });
+
+    it("an inline wrapper around a labelled widget is a boundary", () => {
+        // A widget is a boundary wherever it sits; the transparent wrapper must
+        // be descended into, or it vetoes the run's merge (Gemini's
+        // <sources-carousel-inline> around the source chip).
+        const chip = el(
+            '<span><span><div style="display:inline-flex">' +
+            '<button style="display:flex;padding:2px 6px">Dataiku</button></div></span></span>'
+        );
+        expect(isSegmentBoundary(chip)).toBe(true);
+        // No block-tagged descendant at all: the probe has to hit the control.
+        expect(isSegmentBoundary(el("<span><button>Copy</button></span>"))).toBe(true);
+        expect(isSegmentBoundary(
+            el('<span><span role="button" style="display:inline-block">Copy</span></span>')
+        )).toBe(true);
+    });
+
+    it("an inline wrapper around a control that is not a labelled widget stays inline", () => {
+        // Text-free control: an icon button has nothing of its own to carry.
+        expect(isSegmentBoundary(el('<span><button aria-label="close"></button></span>'))).toBe(false);
+        // An inline `role="button"` is a link styled as text, not an atomic box.
+        expect(isSegmentBoundary(el('<span><a role="button">read more</a></span>'))).toBe(false);
+        // Excluded content stays opaque even when it holds a control.
+        expect(isSegmentBoundary(el("<span><code style=\"display:inline-block\"><button>x</button></code></span>"))).toBe(false);
+    });
+
+    it("falls back to the tag list for a detached wrapper around a button", () => {
+        const span = document.createElement("span");
+        const button = document.createElement("button");
+        button.textContent = "Copy";
+        span.appendChild(button);
+        expect(isSegmentBoundary(span)).toBe(true);
+        const link = document.createElement("span");
+        link.innerHTML = '<a role="button">read more</a>';
+        expect(isSegmentBoundary(link)).toBe(false);
+    });
 });
 
 describe("atomic inline-level elements are boundaries", () => {
@@ -684,6 +733,17 @@ describe("atomic inline-level elements are boundaries", () => {
         const scan = segmentParagraph(p);
         expect(scan.descendChildren).toEqual([p.querySelector("span"), p.querySelector("button")]);
         expect(scan.units).toHaveLength(3);
+    });
+
+    it("an atomic box holding a control is a chip even when the chrome is on the control", () => {
+        // Gemini's source chip: a bare inline-flex <div> around a styled <button>.
+        const p = el(
+            '<p>Source: <span style="display:inline-flex">' +
+            '<button style="display:flex;padding:2px 6px">Dataiku</button></span> today.</p>'
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.descendChildren).toEqual([p.querySelector("span")]);
+        expect(scan.units).toHaveLength(2);
     });
 
     it("a text-free inline-block icon stays in the run", () => {

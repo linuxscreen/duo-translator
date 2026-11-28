@@ -17,5 +17,11 @@
     <div id="inlineonly"><span>A sentence split across </span><b>several inline</b><span> children.</span></div>
     <!-- A single inline wrapper is unwrapped: the span itself is the container. -->
     <div id="lonewrapper"><span id="lonespan">Wrapped in exactly one inline element.</span></div>
+    <!-- Gemini's cited answer paragraph: no non-blank direct text, the sentence
+         threaded through citation spans, an empty footnote slot nested in the
+         last span, and a source chip closing the paragraph. The chip's block-
+         tagged <div> is CSS-inlined to inline-flex and its box chrome sits on
+         the <button> inside, not on the atomic box itself. -->
+    <div id="cited"><b>Frameworks:</b> <span class="cite">Engineers build agents with </span><b><span class="cite">LangGraph</span></b><span class="cite"> and </span><b><span class="cite">CrewAI</span></b><span class="cite">.<x-note><sup style="display:inline-flex"><!----></sup></x-note></span><x-chips>   <x-chip><div style="display:inline-flex"><button style="display:flex;padding:2px 6px;border:0;background-color:#eee"><span style="display:block">Dataiku</span></button></div></x-chip></x-chips></div>
 </body>
 </html>

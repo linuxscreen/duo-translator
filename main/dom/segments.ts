@@ -259,6 +259,16 @@ const ATOMIC_INLINE_DISPLAYS = new Set([
 // rejects them anyway; listing them would imply a behavior we do not have.
 const ATOMIC_TAGS = new Set(["BUTTON"]);
 
+// Controls by markup rather than by paint. An atomic box holding one is a widget
+// even when every bit of its chrome sits on that control instead of on the box
+// (Gemini's source chip: a bare `inline-flex` <div> around a styled <button>).
+const WIDGET_SELECTOR = 'button,[role="button"]';
+
+// The tag probe in `isSegmentBoundary`: anything that could make an inline
+// wrapper a boundary — a block-tagged descendant, or a control that may be a
+// labelled widget. Only a probe: the walker decides from computed style.
+const BOUNDARY_PROBE = `${BLOCK_SELECTOR},${WIDGET_SELECTOR}`;
+
 /** Whether `el`'s computed `display` makes it an atomic inline-level box. */
 function isAtomicInlineBox(el: HTMLElement): boolean {
     const display = computedDisplay(el);
@@ -320,8 +330,10 @@ function hasBoxChrome(el: HTMLElement): boolean {
  * All four conditions are load bearing; each keeps a different thing inside the
  * run, where cutting it out would split a sentence:
  *
- *   - **looks like a widget** — a `<button>`, `role="button"`, or an element
- *     that paints its own box (`hasBoxChrome`). `display: inline-block` alone
+ *   - **looks like a widget** — a `<button>`, `role="button"`, an element
+ *     that paints its own box (`hasBoxChrome`), or one that holds a control
+ *     (`WIDGET_SELECTOR`: the chrome is drawn on the control inside, as on
+ *     Gemini's source chips). `display: inline-block` alone
  *     proves nothing: pages wrap product names and dates in
  *     `<span class="nowrap">` (inline-block + `white-space: nowrap`) purely to
  *     keep them on one line, and that text IS the sentence. Measured on
@@ -380,20 +392,28 @@ export function isAtomicTextUnit(el: HTMLElement): boolean {
     if (!el.firstChild) return false;
     // Cached chrome read before the live text walk: on a real page most
     // text-bearing inline-blocks are nowrap/measurement wrappers, and this
-    // rejects them without walking their subtree.
-    if (!isButton && el.getAttribute("role") !== "button" && !hasBoxChrome(el)) return false;
+    // rejects them without walking their subtree. The control probe is last:
+    // native and early-exit, but not cached.
+    if (
+        !isButton
+        && el.getAttribute("role") !== "button"
+        && !hasBoxChrome(el)
+        && !el.querySelector(WIDGET_SELECTOR)
+    ) {
+        return false;
+    }
     return hasTranslatableText(el);
 }
 
 /**
  * Whether `el` must act as a segment boundary: it is a block box itself, an
  * atomic inline-level box with its own label, or an inline wrapper hiding block
- * content (`<span><div>…`) that has to be descended into instead of being
- * swallowed into an inline run.
+ * content (`<span><div>…`) or a labelled widget (`<span><button>…`) that has to
+ * be descended into instead of being swallowed into an inline run.
  *
  * The tag-level `querySelector` is only a *probe*. It runs natively with an
  * early exit, so it costs nothing on the overwhelming majority of inline
- * elements that hold no block-tagged descendant at all — but it must never be
+ * elements that hold no block-tagged descendant or control at all — but it must never be
  * the verdict on its own: a block-tagged descendant that CSS inlined
  * (`<div style="display:inline">`) renders as inline content, and calling its
  * wrapper a boundary cuts a sentence in half. A probe hit is therefore
@@ -417,6 +437,19 @@ export function isAtomicTextUnit(el: HTMLElement): boolean {
  * blockified to `display:block` and the walker takes it for a real block —
  * and the sentence is cut on both sides of the formula.
  *
+ * Except when the atomic box is itself a labelled widget (`isAtomicTextUnit`),
+ * asked BEFORE the reject: a widget is a boundary wherever it sits, the same
+ * verdict `classify` gives it as a direct child, and a transparent inline
+ * wrapper around one changes nothing about that. Rejecting it too is what broke
+ * Gemini's cited paragraphs: `<sources-carousel-inline>` (inline) wraps the
+ * source chip, an `inline-flex` <div> around a <button>. The wrapper stayed in
+ * the run, and being neither mergeable nor an empty shell it vetoed the merge —
+ * the sentence came out as one unit per citation span.
+ *
+ * Detached elements need no shortcut: without computed style the walker
+ * already degrades to the tag-level verdict (`isBlockBoundary` falls back to
+ * the block tag set, `isAtomicTextUnit` to `<button>`).
+ *
  * Known gap, unchanged from before: the inverse case, a CSS-*blockified* inline
  * tag (`<span><span style="display:block">`), is invisible to the tag probe.
  * Catching it would mean walking every inline subtree unconditionally, which
@@ -439,16 +472,16 @@ export function isSegmentBoundary(el: HTMLElement): boolean {
     // above so the subtree walk inside it only runs for elements that are
     // already known to be atomic boxes.
     if (isAtomicTextUnit(el)) return true;
-    if (!el.querySelector(BLOCK_SELECTOR)) return false;
-    // Detached / no computed style available: keep the tag-level verdict, the
-    // same degradation isBlockBoundary itself falls back to.
-    if (!el.isConnected) return true;
+    if (!el.querySelector(BOUNDARY_PROBE)) return false;
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT, {
         acceptNode(node: Node): number {
             const child = node as HTMLElement;
             if (EXCLUDE_CHILD_ELEMENT_TAGS.has(child.tagName) && !isRenderedScript(child)) {
                 return NodeFilter.FILTER_REJECT;
             }
+            // A labelled widget is never sentence text, however deep the
+            // inline wrapper holds it. Must precede the atomic-box reject.
+            if (isAtomicTextUnit(child)) return NodeFilter.FILTER_ACCEPT;
             // Contained in its own inline rectangle — nothing below can break
             // the wrapper's line. (Disjoint from BLOCK_DISPLAYS, so the order
             // of the two tests is cost only: both read the cached `display`.)

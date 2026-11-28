@@ -91,6 +91,25 @@ test.describe('@segments logical paragraphs (mocked providers)', () => {
         await expect(page.locator('#lonewrapper > .duo-translation')).toHaveCount(0);
     });
 
+    test('a cited sentence closed by a source chip is ONE unit; the chip leaves the run', async ({ page }) => {
+        await page.goto('/segments.html');
+
+        // The chip is translated on its own — wait for it as the sync point, so
+        // the negative assertions below run after the whole paragraph settled.
+        await expect(page.locator('#cited x-chips .duo-translation')).toHaveCount(1);
+
+        // One translation for the sentence, carrying every citation span.
+        const translation = page.locator('#cited > .duo-translation');
+        await expect(translation).toHaveCount(1);
+        await expect(translation).toContainText('Frameworks:');
+        await expect(translation).toContainText('Engineers build agents with');
+        await expect(translation).toContainText('CrewAI');
+        // The chip's label is not part of the sentence.
+        await expect(translation).not.toContainText('Dataiku');
+        // Not one translation per inline child — the regression shape.
+        await expect(page.locator('#cited > b .duo-translation, #cited > span .duo-translation')).toHaveCount(0);
+    });
+
     test('restore removes all unit translations and keeps the original intact; re-translate restores them', async ({ page, serviceWorker }) => {
         await page.goto('/segments.html');
         await expect(page.locator('#mixed > .duo-translation')).toHaveCount(2);
