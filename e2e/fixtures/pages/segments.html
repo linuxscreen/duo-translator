@@ -29,5 +29,9 @@
     <!-- A breadcrumb row: inline-block list items with no box chrome. Items,
          not a sentence — each one gets its own translation. -->
     <ol id="crumbs" style="list-style:none;padding:0"><li style="display:inline-block"><a href="#">Getting started</a></li><li style="display:inline-block"><a href="#">Installation guide</a></li></ol>
+    <!-- Gemini's inline glossary terms: each one an inline-block <button> with
+         every bit of chrome reset (an underlined word + a "?" cue), two inline
+         custom elements deep. Words of the sentence, not controls beside it. -->
+    <p id="glossary"><b>ACID Compliance &amp; Concurrency:</b> Postgres guarantees data integrity through full <response-element class="no-md"><!----><expansion-link><button type="button" class="ec-anchor" style="display:inline-block;padding:0;border:0;background:none;font:inherit;color:inherit"><span class="ec-anchor-text" style="text-decoration:underline">ACID</span><sup class="ec-cue" style="display:inline-block">?</sup></button><!----></expansion-link><!----></response-element> compliance. It uses <response-element class="no-md"><!----><expansion-link><button type="button" class="ec-anchor" style="display:inline-block;padding:0;border:0;background:none;font:inherit;color:inherit"><span class="ec-anchor-text" style="text-decoration:underline">MVCC</span><sup class="ec-cue" style="display:inline-block">?</sup></button><!----></expansion-link><!----></response-element> so heavy read traffic rarely slows down writes.</p>
 </body>
 </html>

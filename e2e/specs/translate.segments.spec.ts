@@ -131,6 +131,24 @@ test.describe('@segments logical paragraphs (mocked providers)', () => {
         await expect(page.locator('#crumbs > .duo-translation')).toHaveCount(0);
     });
 
+    test('inline glossary terms rendered as styled-as-text <button>s stay ONE sentence', async ({ page }) => {
+        await page.goto('/segments.html');
+
+        // One translation for the whole sentence, both terms inside it. The
+        // regression shape is three fragments here (cut at each term), so the
+        // count and the content together can only pass when it is one unit.
+        const translation = page.locator('#glossary > .duo-translation');
+        await expect(translation).toHaveCount(1);
+        await expect(translation).toContainText(ZH);
+        await expect(translation).toContainText('through full');
+        await expect(translation).toContainText('ACID');
+        await expect(translation).toContainText('compliance. It uses');
+        await expect(translation).toContainText('MVCC');
+        await expect(translation).toContainText('rarely slows down writes.');
+        // The terms are not translated on their own.
+        await expect(page.locator('#glossary response-element .duo-translation')).toHaveCount(0);
+    });
+
     test('restore removes all unit translations and keeps the original intact; re-translate restores them', async ({ page, serviceWorker }) => {
         await page.goto('/segments.html');
         await expect(page.locator('#mixed > .duo-translation')).toHaveCount(2);

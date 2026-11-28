@@ -4,13 +4,24 @@
 // that turns a container's direct children into TranslationUnits (maximal
 // runs of inline content) delimited by block-level children and runs of
 // >= SEGMENT_BR_SPLIT_MIN consecutive <br>s.
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import {
     segmentParagraph,
     isBlockBoundary,
     isSegmentBoundary,
     isRenderedScript,
 } from "@/main/dom/segments";
+
+// jsdom ships no UA rules for <button>, so an unstyled one computes as bare
+// text. A browser gives it padding, a border and a background (Chromium:
+// `1px 6px`, `outset`, `buttonface`) — and that paint is what makes a default
+// button a chip (segments.ts `paintsAsControl`). Mirror it, so that
+// `<button>Copy</button>` means here what it means on a page.
+beforeAll(() => {
+    const ua = document.createElement("style");
+    ua.textContent = "button { padding: 1px 6px; border: 2px outset; background-color: buttonface; }";
+    document.head.appendChild(ua);
+});
 
 beforeEach(() => {
     document.body.innerHTML = "";
@@ -665,6 +676,13 @@ describe("isSegmentBoundary — tag-level probe gated by a computed-style rechec
         expect(isSegmentBoundary(el('<span><a role="button">read more</a></span>'))).toBe(false);
         // Excluded content stays opaque even when it holds a control.
         expect(isSegmentBoundary(el("<span><code style=\"display:inline-block\"><button>x</button></code></span>"))).toBe(false);
+        // A <button> with every bit of chrome reset renders as text — Gemini's
+        // inline glossary term, two inline custom elements deep.
+        expect(isSegmentBoundary(el(
+            "<response-element><expansion-link>" +
+            '<button style="padding:0;border:0;background:none">ACID</button>' +
+            "</expansion-link></response-element>"
+        ))).toBe(false);
     });
 
     it("falls back to the tag list for a detached wrapper around a button", () => {
@@ -702,7 +720,8 @@ describe("atomic inline-level elements are boundaries", () => {
     it("splits the sentence when the button sits mid-run — the accepted cost", () => {
         // Documented trade-off, not an oversight: distinguishing "trailing" from
         // "mid-sentence" was evaluated and rejected as not worth the machinery.
-        // Inline links are <a> (display:inline) and are unaffected.
+        // Inline links are <a> (display:inline) and are unaffected; so is a
+        // <button> styled as text (below) — this one carries the UA's chrome.
         const p = el("<p>Click <button>here</button> to continue.</p>");
         const scan = segmentParagraph(p);
         expect(scan.descendChildren).toEqual([p.querySelector("button")]);
@@ -746,14 +765,56 @@ describe("atomic inline-level elements are boundaries", () => {
         expect(segmentParagraph(none).units).toHaveLength(1);
     });
 
-    it("role=button and <button> are chips even with every bit of chrome reset", () => {
+    it("role=button is a chip even with every bit of chrome reset", () => {
+        // A declaration by the author, not a guess from paint.
+        const p = el('<p>Click <span role="button" style="display:inline-block">here</span> now.</p>');
+        const scan = segmentParagraph(p);
+        expect(scan.descendChildren).toEqual([p.querySelector("span")]);
+        expect(scan.units).toHaveLength(2);
+    });
+
+    it("a <button> with every bit of chrome reset is sentence text", () => {
+        // Judged by its paint like any inline-block: reset to text, it renders
+        // as text. (A default one carries the UA's chrome — the tests above.)
+        const p = el('<p>Click <button style="padding:0;border:none;background:none">there</button> now.</p>');
+        const scan = segmentParagraph(p);
+        expect(scan.descendChildren).toEqual([]);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+    });
+
+    it("Gemini's inline glossary terms stay inside the sentence", () => {
+        // The real shape and computed style: each term is an inline-block
+        // <button class="ec-anchor"> with no padding, border or background —
+        // an underlined word plus an inline-block "?" cue — two inline custom
+        // elements deep. Taking the tag for the verdict cut this <p> into five
+        // units: three sentence fragments and the two terms.
+        const term = (word: string) =>
+            '<response-element class="no-md"><!----><expansion-link><button type="button" class="ec-anchor" ' +
+            'style="display:inline-block;padding:0;border:0;background:none">' +
+            `<span class="ec-anchor-text" style="text-decoration:underline">${word}</span>` +
+            '<sup class="ec-cue" style="display:inline-block">?</sup>' +
+            "</button><!----></expansion-link><!----></response-element>";
         const p = el(
-            '<p>Click <span role="button" style="display:inline-block">here</span> or ' +
-            '<button style="padding:0;border:none;background:none">there</button>.</p>'
+            "<p><b>ACID Compliance &amp; Concurrency:</b> Postgres guarantees data integrity through full " +
+            term("ACID") + " compliance. It uses " + term("MVCC") +
+            " so heavy read traffic rarely slows down writes.</p>"
         );
         const scan = segmentParagraph(p);
-        expect(scan.descendChildren).toEqual([p.querySelector("span"), p.querySelector("button")]);
-        expect(scan.units).toHaveLength(3);
+        expect(scan.descendChildren).toEqual([]);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+    });
+
+    it("a bare atomic box around a styled-as-text <button> is not a chip either", () => {
+        // The control inside makes a box a widget only when it paints as one.
+        const p = el(
+            '<p>See <span style="display:inline-flex">' +
+            '<button style="padding:0;border:0;background:none">term</button></span> here.</p>'
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.descendChildren).toEqual([]);
+        expect(scan.units).toHaveLength(1);
     });
 
     it("an atomic box holding a control is a chip even when the chrome is on the control", () => {

@@ -251,15 +251,18 @@ const ATOMIC_INLINE_DISPLAYS = new Set([
     "inline-block", "inline-flex", "inline-grid", "inline-table",
 ]);
 
-// The same verdict by tag, for the case computed style does not deliver one:
-// a detached element. Just <button> — `<select>`/`<input>`/`<textarea>` are
+// Atomic boxes by tag: a <button> is laid out as one whatever its computed
+// `display` reports, and for a detached one (no computed style at all) the tag
+// is the only verdict there is — including the widget half of it, see
+// `paintsAsControl`. Just <button> — `<select>`/`<input>`/`<textarea>` are
 // editable, so the marking scan skips them outright and `isEditable` below
 // rejects them anyway; listing them would imply a behavior we do not have.
 const ATOMIC_TAGS = new Set(["BUTTON"]);
 
-// Controls by markup rather than by paint. An atomic box holding one is a widget
-// even when every bit of its chrome sits on that control instead of on the box
-// (Gemini's source chip: a bare `inline-flex` <div> around a styled <button>).
+// Controls by markup. An atomic box holding one that paints as a control is a
+// widget even when every bit of the chrome sits on that control instead of on
+// the box (Gemini's source chip: a bare `inline-flex` <div> around a styled
+// <button>). Also the probe half of `isSegmentBoundary`.
 const WIDGET_SELECTOR = 'button,[role="button"]';
 
 // The tag probe in `isSegmentBoundary`: anything that could make an inline
@@ -316,6 +319,33 @@ function hasBoxChrome(el: HTMLElement): boolean {
 }
 
 /**
+ * Whether `el` presents itself as a control by what it paints. A `<button>` is
+ * held to the same test as any other element, not waved through by its tag: the
+ * UA stylesheet gives a default one padding, a border and a background, so an
+ * untouched button still qualifies — while one with every bit of chrome reset
+ * renders as plain text and is plain text. Gemini draws its inline glossary
+ * terms that way ("full <u>ACID</u> compliance", a `<button class="ec-anchor">`
+ * mid-sentence); taking the tag for the verdict cut that sentence at every term.
+ *
+ * A detached element has no computed style to ask, so the tag answers for it.
+ */
+function paintsAsControl(el: HTMLElement): boolean {
+    return el.isConnected ? hasBoxChrome(el) : ATOMIC_TAGS.has(el.tagName);
+}
+
+/**
+ * Whether `el` holds a control that is one: declared (`role="button"`) or
+ * painted (`paintsAsControl`). A styled-as-text `<button>` inside an otherwise
+ * bare box makes it no more of a widget than it is itself.
+ */
+function holdsControl(el: HTMLElement): boolean {
+    for (const control of el.querySelectorAll<HTMLElement>(WIDGET_SELECTOR)) {
+        if (control.getAttribute("role") === "button" || paintsAsControl(control)) return true;
+    }
+    return false;
+}
+
+/**
  * Whether `el` is an atomic inline-level box carrying a label of its own — a
  * button, a chip, a badge.
  *
@@ -328,10 +358,12 @@ function hasBoxChrome(el: HTMLElement): boolean {
  * All four conditions are load bearing; each keeps a different thing inside the
  * run, where cutting it out would split a sentence:
  *
- *   - **looks like a widget** — a `<button>`, `role="button"`, a list item,
- *     an element that paints its own box (`hasBoxChrome`), or one that holds a
- *     control (`WIDGET_SELECTOR`: the chrome is drawn on the control inside, as
- *     on Gemini's source chips). An `inline-block` `<li>` is one entry of a
+ *   - **looks like a widget** — `role="button"`, a list item, an element that
+ *     paints its own box (`paintsAsControl`), or one that holds a control that
+ *     does (`holdsControl`: the chrome is drawn on the control inside, as on
+ *     Gemini's source chips). A `<button>` qualifies by its paint, not by its
+ *     tag — reset to plain text it is plain text (Gemini's inline glossary
+ *     terms), and a default one carries the UA's chrome. An `inline-block` `<li>` is one entry of a
  *     horizontal breadcrumb, menu or link row (docs.github.com, apple.com's
  *     footer) — an item of its own, not a piece of a sentence. A
  *     `display: inline` `<li>` is not an atomic box and never gets here: those
@@ -383,13 +415,12 @@ export function isAtomicTextUnit(el: HTMLElement): boolean {
     // Cached chrome read before the live text walk: on a real page most
     // text-bearing inline-blocks are nowrap/measurement wrappers, and this
     // rejects them without walking their subtree. The control probe is last:
-    // native and early-exit, but not cached.
+    // native, and empty for nearly every box, but not cached.
     if (
-        !isButton
-        && el.getAttribute("role") !== "button"
+        el.getAttribute("role") !== "button"
         && el.tagName !== "LI"
-        && !hasBoxChrome(el)
-        && !el.querySelector(WIDGET_SELECTOR)
+        && !paintsAsControl(el)
+        && !holdsControl(el)
     ) {
         return false;
     }
