@@ -9,7 +9,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import {
     isBlockBoundary,
-    isMergeableInline,
     isSegmentBoundary,
     segmentParagraph,
 } from "@/main/dom/segments";
@@ -109,18 +108,38 @@ describe("shadow hosts as segment boundaries", () => {
         expect(segmentParagraph(wrap).descendChildren).toEqual([]);
     });
 
-    it("a text-bearing host is never merged into a run", () => {
+    it("a run made only of components is not a unit — each is descended into", () => {
+        // A unit's serialization never crosses a shadow boundary, so merging
+        // these would build a unit that reads nothing, and the hosts would no
+        // longer be descended into: their text would never be translated.
         const wrap = el("<div><x-a></x-a><x-b></x-b></div>");
         const a = wrap.querySelector("x-a") as HTMLElement;
+        const b = wrap.querySelector("x-b") as HTMLElement;
         shadow(a, "<span>Component text.</span>");
+        shadow(b, "<span>More component text.</span>");
 
-        expect(isMergeableInline(a)).toBe(false);
+        const scan = segmentParagraph(wrap);
+        expect(scan.units).toEqual([]);
+        expect(scan.descendChildren).toEqual([a, b]);
     });
 
-    it("an empty host is still rejected from merging, as before", () => {
-        const wrap = el("<div><x-icon></x-icon></div>");
-        const icon = wrap.querySelector("x-icon") as HTMLElement;
-        expect(isMergeableInline(icon)).toBe(false);
+    it("an inline host next to light text joins the sentence — the accepted gap", () => {
+        // Same as in a criterion-1 run (see isTranslatableShadowHost): the
+        // sentence stays whole, the host's inline prose is not translated.
+        const wrap = el("<div><span>Hello </span><x-a></x-a></div>");
+        const a = wrap.querySelector("x-a") as HTMLElement;
+        shadow(a, "<span>inline prose</span>");
+
+        const scan = segmentParagraph(wrap);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].nodes).toEqual(Array.from(wrap.childNodes));
+    });
+
+    it("an empty host is an empty shell — a lone text element is still unwrapped", () => {
+        const wrap = el("<div><x-icon></x-icon><span>text</span></div>");
+        const scan = segmentParagraph(wrap);
+        expect(scan.units).toEqual([]);
+        expect(scan.descendChildren).toEqual(Array.from(wrap.children));
     });
 });
 

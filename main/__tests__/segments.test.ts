@@ -9,7 +9,6 @@ import {
     segmentParagraph,
     isBlockBoundary,
     isSegmentBoundary,
-    isMergeableInline,
     isRenderedScript,
 } from "@/main/dom/segments";
 
@@ -175,24 +174,59 @@ describe("segmentParagraph — run qualification (text anywhere inside the run)"
         ]);
     });
 
-    it("does NOT merge a run holding an inline-block element", () => {
+    // Merge by default: anything left in a run flows on the same lines, so an
+    // element the old whitelist did not foresee must not cut the sentence. Each
+    // shape below used to veto the merge and split the run per inline child.
+    it("merges a run holding an inline-block element without chrome", () => {
         const div = el(
-            '<div><span>lead </span><span style="display:inline-block">chip</span></div>'
+            '<div><span>lead </span><span style="display:inline-block">wrapped</span></div>'
         );
         const scan = segmentParagraph(div);
-        expect(scan.units).toHaveLength(0);
-        expect(scan.descendChildren).toEqual(Array.from(div.querySelectorAll(":scope > span")));
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].nodes).toEqual(Array.from(div.childNodes));
+        expect(scan.descendChildren).toEqual([]);
     });
 
-    it("does NOT merge a run holding an <img> — a leaf that is not text", () => {
+    it("an <img> between two spans sits in the sentence, it does not veto", () => {
         const div = el('<div><span>Hello </span><img src="x"><span>world</span></div>');
         const scan = segmentParagraph(div);
-        expect(scan.units).toHaveLength(0);
-        expect(scan.descendChildren).toEqual([
-            div.querySelector("span"),
-            div.querySelector("img"),
-            div.querySelector("span:last-of-type"),
-        ]);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].nodes).toEqual(Array.from(div.childNodes));
+    });
+
+    it("merges a sentence threaded through inline <code> (Gemini)", () => {
+        // Every piece of prose in its own <span>, file names in <code>, no
+        // direct text node at all — the whitelist cut this into eight units.
+        const p = el(
+            "<p><b>Code Implementation:</b><span> Modified </span><code>codes/pipeline.py</code>" +
+            "<span> (prompt appending &amp; early tool access), </span><span> </span>" +
+            "<code>codes/utils/tools.py</code><span> (exact/alias matching),</span><span> and </span>" +
+            "<code>codes/inference.py</code><span> (toggle flag),</span><span> while keeping </span>" +
+            "<code>codes/evaluation.py</code><span> completely unchanged.</span></p>"
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+        expect(scan.units[0].nodes).toEqual(Array.from(p.childNodes));
+        expect(scan.descendChildren).toEqual([]);
+    });
+
+    it("one text element next to an opaque atom is a sentence, not an unwrap", () => {
+        // `<code>` counts as content: "Use " must not be translated on its own.
+        const p = el("<p><span>Use </span><code>npm</code></p>");
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].nodes).toEqual(Array.from(p.childNodes));
+    });
+
+    it("merges spans whose text sits in a display:contents child (ChatGPT)", () => {
+        const p = el(
+            '<p><span><strong style="display:contents">Flutter</strong></span>' +
+            '<span> is a UI framework.</span></p>'
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.descendChildren).toEqual([]);
     });
 
     it("an empty shell between run elements does not disqualify the merge", () => {
@@ -237,7 +271,7 @@ describe("segmentParagraph — run qualification (text anywhere inside the run)"
         }
     });
 
-    it("an empty shell does not count toward the two mergeable elements", () => {
+    it("an empty shell does not count toward the two content elements", () => {
         // One text-bearing element plus scaffolding is still criterion 2's
         // unwrap: the container stays tight and the cache key unchanged.
         const div = el("<div><span></span><span>text</span></div>");
@@ -246,10 +280,59 @@ describe("segmentParagraph — run qualification (text anywhere inside the run)"
         expect(scan.descendChildren).toEqual(Array.from(div.querySelectorAll("span")));
     });
 
-    it("a shell holding a block, a <br> or an excluded tag still disqualifies", () => {
-        for (const inner of ['<span style="display:block"></span>', "<br>", '<img src="x">']) {
+    it("an element holding only a <br> or an excluded tag is content, not a veto", () => {
+        for (const inner of ["<br>", '<img src="x">', "<code>x</code>"]) {
             const div = el(`<div><span>Hello </span><i>${inner}</i><span>world</span></div>`);
-            expect(segmentParagraph(div).units).toHaveLength(0);
+            const scan = segmentParagraph(div);
+            expect(scan.units, inner).toHaveLength(1);
+            expect(scan.units[0].nodes, inner).toEqual(Array.from(div.childNodes));
+        }
+    });
+
+    it("a display:none element neither counts nor vetoes", () => {
+        // Collapsed menu: every item hidden → nothing to merge, each descended.
+        const menu = el(
+            '<div><span style="display:none">Donate</span><span style="display:none">Log in</span></div>'
+        );
+        expect(segmentParagraph(menu).units).toHaveLength(0);
+        expect(segmentParagraph(menu).descendChildren).toEqual(Array.from(menu.children));
+        // One visible message among hidden alternatives: still a lone element.
+        const flash = el(
+            '<div><span>Signed in elsewhere.</span><span style="display:none">Signed out.</span></div>'
+        );
+        expect(segmentParagraph(flash).units).toHaveLength(0);
+        // Inside a visible sentence it rides along, it does not cut.
+        const p = el(
+            '<p><span>Hello </span><span style="display:none">hidden</span><span>world</span></p>'
+        );
+        expect(segmentParagraph(p).units).toHaveLength(1);
+        expect(segmentParagraph(p).units[0].nodes).toEqual(Array.from(p.childNodes));
+    });
+
+    it("an inline-block <li> row is a row of items; an inline <li> row is text", () => {
+        // Breadcrumbs / footer link rows: inline-block items with no chrome.
+        const crumbs = el(
+            '<ol><li style="display:inline-block"><a>Home</a></li>' +
+            '<li style="display:inline-block"><a>Get started</a></li></ol>'
+        );
+        expect(segmentParagraph(crumbs).units).toHaveLength(0);
+        expect(segmentParagraph(crumbs).descendChildren).toEqual(Array.from(crumbs.children));
+        // Behind an inline wrapper too — the walker asks the same predicate.
+        const wrap = el('<span><li style="display:inline-block">Home</li></span>');
+        expect(isSegmentBoundary(wrap)).toBe(true);
+        // `display:inline` items flow as text (Wikipedia's navbox lists): one
+        // unit, exactly as before.
+        const hlist = el('<ul><li style="display:inline">AMP</li><li style="display:inline">Angular</li></ul>');
+        expect(segmentParagraph(hlist).units).toHaveLength(1);
+    });
+
+    it("content without readable text never makes a unit on its own", () => {
+        // Two opaque atoms, or an atom next to a shell: nothing to translate.
+        for (const html of [
+            '<div><img src="x"><code>x</code></div>',
+            "<div><code>a()</code><i></i></div>",
+        ]) {
+            expect(segmentParagraph(el(html)).units, html).toHaveLength(0);
         }
     });
 
@@ -455,68 +538,6 @@ describe("isBlockBoundary — computed style first, static tag set fallback", ()
         const scan = segmentParagraph(div);
         expect(scan.units).toHaveLength(2);
         expect(scan.descendChildren).toEqual([div.querySelector("span")]);
-    });
-});
-
-describe("isMergeableInline — all-inline subtree, every leaf a non-blank text node", () => {
-    it("accepts a plain inline element holding text", () => {
-        expect(isMergeableInline(el("<span>text</span>"))).toBe(true);
-        expect(isMergeableInline(el("<a>text</a>"))).toBe(true);
-    });
-
-    it("accepts nested and branching inline subtrees", () => {
-        expect(isMergeableInline(el("<b><i><span>text</span></i></b>"))).toBe(true);
-        expect(isMergeableInline(el("<a><span>a</span></a>"))).toBe(true);
-        expect(isMergeableInline(el("<a>b<span>a</span></a>"))).toBe(true);
-        expect(isMergeableInline(el("<a><span>a</span><span>b</span></a>"))).toBe(true);
-    });
-
-    it("skips blank text nodes and comments", () => {
-        expect(isMergeableInline(el("<span> <b>text</b> </span>"))).toBe(true);
-        expect(isMergeableInline(el("<span><!-- react --><b>text</b></span>"))).toBe(true);
-    });
-
-    it("rejects a subtree holding a non-inline box", () => {
-        expect(isMergeableInline(el("<a><span>a</span><div>b</div></a>"))).toBe(false);
-        expect(isMergeableInline(el("<a><p>text</p></a>"))).toBe(false);
-        expect(
-            isMergeableInline(el('<span><span style="display:inline-block">text</span></span>'))
-        ).toBe(false);
-        expect(isMergeableInline(el('<span style="display:block">text</span>'))).toBe(false);
-        expect(isMergeableInline(el('<span style="display:contents">text</span>'))).toBe(false);
-    });
-
-    it("rejects a subtree whose leaf is not a text node", () => {
-        expect(isMergeableInline(el('<a><span>a</span><img src="x"></a>'))).toBe(false);
-        expect(isMergeableInline(el("<a>text<br></a>"))).toBe(false);
-        expect(isMergeableInline(el("<a>text<i><br></i></a>"))).toBe(false);
-    });
-
-    it("skips an empty shell nested in the subtree", () => {
-        expect(isMergeableInline(el("<a>text<i></i></a>"))).toBe(true);
-        expect(
-            isMergeableInline(el('<a>text<x-note><sup style="display:inline-flex"><!----></sup></x-note></a>'))
-        ).toBe(true);
-    });
-
-    it("rejects an element with nothing to translate", () => {
-        expect(isMergeableInline(el("<span> </span>"))).toBe(false);
-        expect(isMergeableInline(el("<span></span>"))).toBe(false);
-    });
-
-    it("rejects excluded tags and editable subtrees even when they hold text", () => {
-        expect(isMergeableInline(el("<code>foo()</code>"))).toBe(false);
-        expect(isMergeableInline(el("<span><code>foo()</code></span>"))).toBe(false);
-        expect(isMergeableInline(el("<span><textarea>x</textarea></span>"))).toBe(false);
-    });
-
-    it("falls back to the static tag set for detached elements", () => {
-        const span = document.createElement("span");
-        span.textContent = "text";
-        expect(isMergeableInline(span)).toBe(true);
-        const div = document.createElement("div");
-        div.textContent = "text";
-        expect(isMergeableInline(div)).toBe(false);
     });
 });
 

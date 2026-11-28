@@ -23,5 +23,11 @@
          tagged <div> is CSS-inlined to inline-flex and its box chrome sits on
          the <button> inside, not on the atomic box itself. -->
     <div id="cited"><b>Frameworks:</b> <span class="cite">Engineers build agents with </span><b><span class="cite">LangGraph</span></b><span class="cite"> and </span><b><span class="cite">CrewAI</span></b><span class="cite">.<x-note><sup style="display:inline-flex"><!----></sup></x-note></span><x-chips>   <x-chip><div style="display:inline-flex"><button style="display:flex;padding:2px 6px;border:0;background-color:#eee"><span style="display:block">Dataiku</span></button></div></x-chip></x-chips></div>
+    <!-- Gemini again: every piece of prose in its own <span>, file names in
+         inline <code>, no direct text node. One sentence, one unit. -->
+    <p id="codeinline"><b>Code Implementation:</b><span> Modified </span><code>codes/pipeline.py</code><span> (prompt appending), </span><span> </span><code>codes/utils/tools.py</code><span> (alias matching), and </span><code>codes/inference.py</code><span> (toggle flag), while keeping </span><code>codes/evaluation.py</code><span> completely unchanged.</span></p>
+    <!-- A breadcrumb row: inline-block list items with no box chrome. Items,
+         not a sentence — each one gets its own translation. -->
+    <ol id="crumbs" style="list-style:none;padding:0"><li style="display:inline-block"><a href="#">Getting started</a></li><li style="display:inline-block"><a href="#">Installation guide</a></li></ol>
 </body>
 </html>

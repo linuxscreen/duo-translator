@@ -7,18 +7,16 @@
 // back to the marking scan so nested paragraphs (<li>, <p>, …) become units of
 // their own.
 //
-// A run with no direct text of its own can still become a unit, but only when
-// *every* element in it is mergeable (`isMergeableInline`: an all-inline subtree
-// whose every leaf is a non-blank text node) or an empty shell (`isEmptyShell`:
-// scaffolding that renders no content of its own). That is what makes
-// `<div><span>Hello </span><span>world</span></div>` one sentence-sized unit
-// instead of one translation per span, while keeping runs that are really page
-// structure — a nested block, an `<img>`, an inline-block chip — out of the
-// merge; those are descended into and become containers of their own. The old
-// "container must own >= 1 valid direct text node" gate (isParagraphElement) is
-// gone. See `flushRun` for the four ordered criteria, including the
-// lone-inline-wrapper unwrap that keeps containers tight and translation-cache
-// keys byte-compatible.
+// A run with no direct text of its own still becomes a unit when it holds at
+// least two content-bearing elements and some readable text (`isMergeableRun`).
+// That is what makes `<div><span>Hello </span><span>world</span></div>` one
+// sentence-sized unit instead of one translation per span. Merging is the
+// default on purpose: the run was already cut wherever layout cuts it (block
+// boxes, labelled widgets, `<br><br>`), and a wrongly merged row costs far less
+// than a wrongly cut sentence. The old "container must own >= 1 valid direct
+// text node" gate (isParagraphElement) is gone. See `flushRun` for the four
+// ordered criteria, including the lone-inline-wrapper unwrap that keeps
+// containers tight and translation-cache keys byte-compatible.
 //
 // Units are *derived data* — recomputed from the live DOM on every call,
 // never stored. "Already translated" is likewise derived from the presence of
@@ -124,12 +122,12 @@ const displayCache = new WeakMap<Element, string>();
 /**
  * Computed `display` of a connected element, or undefined when unavailable.
  *
- * Memoized, and NOT redundantly with the two derived caches below: they store
- * their own booleans, so they never spare the underlying `getComputedStyle`.
- * The marking scan asks both questions of the same element in one pass —
- * `classify` → `isSegmentBoundary` → `isBlockBoundary`, then `flushRun` →
- * `isMergeableInline` → `isInlineBox` — so without this the element pays for
- * style resolution twice per scan.
+ * Memoized, and NOT redundantly with `boundaryCache`: that one stores a derived
+ * boolean, so it never spares the underlying `getComputedStyle`. `classify`
+ * asks two questions of the same element in one pass — `isBlockBoundary` and
+ * then `isAtomicTextUnit` → `isAtomicInlineBox` (the boundary walker asks the
+ * same pair of the descendants it visits) — so without this the element pays
+ * for style resolution twice per scan.
  *
  * Only a real answer is cached. A detached element has no computed style at
  * all, and remembering that absence would freeze the tag-set fallback in place
@@ -245,7 +243,7 @@ export function isBlockBoundary(el: HTMLElement): boolean {
 }
 
 // Inline-*level* boxes laid out as one unbreakable rectangle. An explicit list,
-// NOT `!isInlineBox(el)`: `display: contents` generates no box of its own (what
+// NOT "anything but `inline`": `display: contents` generates no box of its own (what
 // its children render as is the question `isBlockBoundary` already answers) and
 // `display: none` is a collapsed region. Calling either one atomic would cut
 // sentences in half.
@@ -330,10 +328,15 @@ function hasBoxChrome(el: HTMLElement): boolean {
  * All four conditions are load bearing; each keeps a different thing inside the
  * run, where cutting it out would split a sentence:
  *
- *   - **looks like a widget** — a `<button>`, `role="button"`, an element
- *     that paints its own box (`hasBoxChrome`), or one that holds a control
- *     (`WIDGET_SELECTOR`: the chrome is drawn on the control inside, as on
- *     Gemini's source chips). `display: inline-block` alone
+ *   - **looks like a widget** — a `<button>`, `role="button"`, a list item,
+ *     an element that paints its own box (`hasBoxChrome`), or one that holds a
+ *     control (`WIDGET_SELECTOR`: the chrome is drawn on the control inside, as
+ *     on Gemini's source chips). An `inline-block` `<li>` is one entry of a
+ *     horizontal breadcrumb, menu or link row (docs.github.com, apple.com's
+ *     footer) — an item of its own, not a piece of a sentence. A
+ *     `display: inline` `<li>` is not an atomic box and never gets here: those
+ *     lists flow as text (Wikipedia's navbox name lists) and merge as before.
+ *     `display: inline-block` alone
  *     proves nothing: pages wrap product names and dates in
  *     `<span class="nowrap">` (inline-block + `white-space: nowrap`) purely to
  *     keep them on one line, and that text IS the sentence. Measured on
@@ -349,7 +352,7 @@ function hasBoxChrome(el: HTMLElement): boolean {
  * Deliberately NOT memoized as a whole. The box halves are cached one level down
  * (`computedDisplay`, `hasBoxChrome`), and the text half must stay live: a
  * component that fills its label after first paint would be frozen as "not
- * atomic" forever. This is the same trap that keeps `isMergeableInline` uncached.
+ * atomic" forever.
  */
 // Ruby annotation elements (<ruby>, <rb>, <rt>, <rtc>, <rp>). In browsers their
 // UA `display` values are `ruby`, `ruby-base`, `ruby-text`, `ruby-text-container`
@@ -360,19 +363,6 @@ function hasBoxChrome(el: HTMLElement): boolean {
 // inline runs.
 const RUBY_INNER_TAGS = new Set(["RB", "RT", "RTC"]);
 const RUBY_TAGS = new Set(["RUBY", "RB", "RT", "RTC", "RP"]);
-const INLINE_DISPLAYS = new Set([
-    "inline",
-    "ruby",
-    "ruby-base",
-    "ruby-text",
-    "ruby-base-container",
-    "ruby-text-container",
-]);
-
-function isRubyInlineElement(el: HTMLElement): boolean {
-    if (el.tagName === "RUBY") return !isBlockBoundary(el);
-    return RUBY_INNER_TAGS.has(el.tagName);
-}
 
 function isRubyContainer(el: HTMLElement): boolean {
     return el.tagName === "RUBY" || computedDisplay(el) === "ruby";
@@ -397,6 +387,7 @@ export function isAtomicTextUnit(el: HTMLElement): boolean {
     if (
         !isButton
         && el.getAttribute("role") !== "button"
+        && el.tagName !== "LI"
         && !hasBoxChrome(el)
         && !el.querySelector(WIDGET_SELECTOR)
     ) {
@@ -408,8 +399,9 @@ export function isAtomicTextUnit(el: HTMLElement): boolean {
 /**
  * Whether `el` must act as a segment boundary: it is a block box itself, an
  * atomic inline-level box with its own label, or an inline wrapper hiding block
- * content (`<span><div>…`) or a labelled widget (`<span><button>…`) that has to
- * be descended into instead of being swallowed into an inline run.
+ * content (`<span><div>…`) or a labelled widget
+ * (`<span><button>…`) that has to be descended into instead of being swallowed
+ * into an inline run.
  *
  * The tag-level `querySelector` is only a *probe*. It runs natively with an
  * early exit, so it costs nothing on the overwhelming majority of inline
@@ -493,115 +485,23 @@ export function isSegmentBoundary(el: HTMLElement): boolean {
 }
 
 /**
- * Whether `el` renders as a plain inline box. Strictly `display: inline` —
- * `inline-block` / `inline-flex` / `inline-grid` are excluded on purpose: they
- * are atomic boxes, laid out as a single unbreakable rectangle rather than as
- * text flowing with its neighbours, so their content is not part of the
- * surrounding sentence. `display: contents` is excluded too (it generates no box
- * of its own, and what its children render as is already the boundary
- * question `isBlockBoundary` answers).
- *
- * Detached elements / environments without computed style fall back to the
- * static tag set, the same degradation `isBlockBoundary` uses.
- *
- * Cached like `isBlockBoundary`, and for the same reason squared: `display`
- * rarely changes at runtime, a stale hit only degrades to static-tag precision,
- * and `isMergeableInline` asks this of *every element in a run's subtree* on
- * *every* scan — uncached that is one `getComputedStyle` per element per scan.
- */
-const inlineBoxCache = new WeakMap<Element, boolean>();
-
-function isInlineBox(el: HTMLElement): boolean {
-    const cached = inlineBoxCache.get(el);
-    if (cached !== undefined) return cached;
-    const display = computedDisplay(el);
-    const result =
-        display === undefined
-            ? !blockTagSet.has(el.tagName.toLowerCase())
-            : INLINE_DISPLAYS.has(display);
-    inlineBoxCache.set(el, result);
-    return result;
-}
-
-/**
- * Whether `el` may be merged into a sibling run — the gate on run merging
- * (criterion 3 in `flushRun`). Two conditions on the whole subtree, `el`
- * included:
- *
- *   1. **every element in it is an inline box** — one block/inline-block
- *      descendant anywhere and the element is out (`<a><span>a</span><div/></a>`);
- *   2. **every leaf is a non-blank text node** — an element that bottoms out in
- *      anything else contributes a box the merged text can't account for, so it
- *      is out too: `<img>`, a `<br>`, an `<svg>`. The one exception is an empty
- *      shell (`isEmptyShell`: `<i></i>`, an empty citation marker), which is
- *      skipped like a comment — it holds nothing the sentence could lose.
- *
- * Branching is fine (that was the point of merging in the first place):
- * `<a><span>a</span></a>`, `<a>b<span>a</span></a>` and
- * `<a><span>a</span><span>b</span></a>` all qualify.
- *
- * Non-element nodes other than text — comments in particular — are simply
- * skipped: they render nothing, and a React `<!---->` marker between two spans
- * must not disqualify ordinary markup. Blank text nodes are skipped the same way
- * (the whitespace in `<span> <b>x</b> </span>`), but they cannot satisfy
- * condition 2 on their own — an element with no non-blank text anywhere inside
- * has nothing to merge and is rejected.
- *
- * `excludedTagSet` tags (`<code>`, `<pre>`, `<video>`, `<img>`, …) and editable
- * subtrees are rejected outright even when they do hold text: the marking scan
- * refuses to translate them, so their text must not qualify a run either. This
- * is what keeps `<div><code>foo()</code><code>bar()</code></div>` out of the
- * merged path.
- */
-export function isMergeableInline(el: HTMLElement): boolean {
-    // Ordered by cost, not by importance — all three reject, so the order only
-    // decides how much is paid before the answer. `classify` has just resolved
-    // this element's `display` (see computedDisplay), so this is a WeakMap hit,
-    // and on a real page most element children are blocks and stop right here.
-    if (!isInlineBox(el) && !isRubyInlineElement(el)) return false;
-    // Its text is in another tree: `getTextNodesAndText` would never see it, so
-    // merging would build a unit whose serialization silently omits it.
-    // An EMPTY host (`<x-icon></x-icon>`) is unaffected — it already fails the
-    // "every leaf is a non-blank text node" test below.
-    if (isTranslatableShadowHost(el)) return false;
-    if (isExcludedNodeType(el) || isEditable(el)) return false;
-    let hasText = false;
-    for (const child of el.childNodes) {
-        if (child.nodeType === Node.TEXT_NODE) {
-            if (contentValid(child)) hasText = true;
-            continue;
-        }
-        // Comments and other non-element nodes render nothing — skip them.
-        if (child.nodeType !== Node.ELEMENT_NODE) continue;
-        // <rp> carries fallback parentheses (`(` / `)`) hidden with
-        // `display:none` in ruby-capable browsers — neutral to merging, like a
-        // comment.
-        if ((child as HTMLElement).tagName === "RP") continue;
-        if (isMergeableInline(child as HTMLElement)) {
-            hasText = true; // a mergeable child always carries text of its own
-            continue;
-        }
-        if (!isEmptyShell(child as HTMLElement)) return false;
-    }
-    return hasText;
-}
-
-/**
  * Whether `el` is an empty shell: an element whose subtree renders no content a
  * sentence could own — no non-blank text, no excluded tag (`<img>`, `<svg>`,
  * `<code>`, …), nothing editable, no shadow tree, no `<br>` and no block box.
  *
- * Such an element is neutral to run merging, the same way a comment is: it must
- * not qualify a run, and it must not disqualify one either. Pages scatter them
- * through ordinary prose as scaffolding — an empty `<span class="citation">`
- * opening a cited range, a footnote slot the framework has not filled, a CSS
- * icon — and letting one veto the merge cuts the sentence into one unit per
- * inline child. Its own `display` is deliberately not asked unless it is a block:
- * an empty `inline-flex` box carries no label, which is exactly why
- * `isAtomicTextUnit` does not call it atomic either.
+ * Such an element is neutral to run merging, the same way a comment is: it does
+ * not count toward the two content-bearing elements criterion 3 asks for. Pages
+ * scatter them through ordinary prose as scaffolding — an empty
+ * `<span class="citation">` opening a cited range, a footnote slot the framework
+ * has not filled, a CSS icon. Not counting them is what keeps
+ * `<div><span></span><span>text</span></div>` on criterion 2's unwrap, so the
+ * container stays tight and the cache key unchanged. Its own `display` is
+ * deliberately not asked unless it is a block: an empty `inline-flex` box
+ * carries no label, which is exactly why `isAtomicTextUnit` does not call it
+ * atomic either.
  *
- * Only ever asked of elements that already failed `isMergeableInline`, on the
- * criterion-3 path, so the walk is off the common path entirely.
+ * Only asked of run elements that carry no readable text, on the criterion-3
+ * path, so the walk is off the common path entirely.
  */
 function isEmptyShell(el: HTMLElement): boolean {
     const stack: HTMLElement[] = [el];
@@ -624,25 +524,65 @@ function isEmptyShell(el: HTMLElement): boolean {
 }
 
 /**
- * Criterion 3 of `flushRun`: >= 2 mergeable elements (the rest empty shells),
- * or a lone mergeable `<ruby>` container. A lone `<ruby>` must NOT be
- * unwrapped by criterion 2: descending into `<ruby>` would insert the
- * translation inside the ruby box itself (breaking ruby layout or splitting
- * `<rb>` and `<rt>` into separate units).
+ * Criterion 3 of `flushRun`: a run with no direct text of its own is ONE unit
+ * when it holds at least two content-bearing elements (anything but an empty
+ * shell) and at least one of them carries text the unit can read.
+ *
+ * Merge by default, on purpose. The run was already cut wherever layout cuts
+ * it — block boxes (flex/grid items, floats and absolutely positioned elements
+ * are blockified), labelled widgets, `<br><br>` — so everything left in it
+ * flows on the same lines: that is what a reader sees as one paragraph. This
+ * gate used to be a whitelist (every element an all-inline, all-text subtree),
+ * and every element it did not foresee vetoed the merge and cut the sentence
+ * into one unit per inline child: an empty citation marker, an inline-block
+ * wrapper, a source chip, an inline `<code>` — one real-site bug each, on pages
+ * that wrap every piece of text in a `<span>`. A wrong cut destroys the
+ * sentence (no context, fragments interleaved with the original); a wrong merge
+ * translates a row of loose items as one line. The second is the cheaper
+ * failure, and it is the same trade criterion 1 has always made.
+ *
+ * What the two conditions still keep out:
+ *   - **one content element** (plus shells) is criterion 2's unwrap, not a
+ *     merge — a lone wrapper is descended into;
+ *   - **no readable text** — `<div><code>a()</code><code>b()</code></div>` is
+ *     code, not prose. "Readable" is light-DOM text only (`pierceShadow`
+ *     false): the unit's serialization does not cross a shadow boundary, so a
+ *     run made only of components must not become a unit that reads nothing —
+ *     the components would not be descended into either, and their text would
+ *     never be translated. `<code>`, formulas, `<img>`, editable controls and
+ *     shadow hosts do count as content: they sit in the sentence as opaque
+ *     atoms, exactly as they do in a criterion-1 run.
+ *
+ * A `display: none` element is skipped outright, like a shell: it renders
+ * nothing on the line now, and what it will render once shown is unknown. The
+ * shape is a collapsed menu (Wikipedia's dropdown copies: every `<li>` hidden)
+ * or alternative messages of which one is visible (GitHub's session flash);
+ * counting them would merge the hidden items into one unit, and the dropdown,
+ * once open, would carry one translation for the whole menu. Not counted, they
+ * are descended into and translated item by item when they appear — what the
+ * old whitelist did for them. Not a boundary either: a hidden span inside a
+ * visible sentence must not cut it.
+ *
+ * A lone `<ruby>` qualifies on its own: criterion 2 would unwrap it and put the
+ * translation inside the ruby box, or split `<rb>` and `<rt>` into two units.
  */
 function isMergeableRun(elements: HTMLElement[]): boolean {
-    if (elements.length === 0) return false;
-    let mergeable = 0;
+    let content = 0;
+    let readable = false;
     let hasRuby = false;
     for (const el of elements) {
-        if (isMergeableInline(el)) {
-            mergeable++;
-            if (isRubyContainer(el)) hasRuby = true;
+        if (computedDisplay(el) === "none") continue;
+        if (hasTranslatableText(el, false)) {
+            readable = true;
+            content++;
+            // Not an `<rp>`-only one: its parentheses are fallback text, not content.
+            if (isRubyContainer(el) && !isEmptyShell(el)) hasRuby = true;
         } else if (!isEmptyShell(el)) {
-            return false;
+            content++;
         }
+        if (readable && content > 1) return true;
     }
-    return mergeable > 1 || (mergeable === 1 && hasRuby);
+    return hasRuby;
 }
 
 type NodeKind = "text" | "passive" | "duo-marker" | "duo-indicator" | "br" | "block" | "inline";
@@ -704,19 +644,18 @@ export function segmentParagraph(container: UnitContainer): SegmentScan {
         //      (`<div><span>text</span></div>`) so the container stays as tight
         //      as possible, the translation is inserted closest to the text,
         //      and the cache key matches what the whole-element path produced;
-        //   3. no direct text, >= 2 mergeable element nodes (see
-        //      `isMergeableInline`: all-inline subtree, every leaf a non-blank
-        //      text node), and every other element in the run an empty shell
-        //      (`isEmptyShell`) → one unit spanning the whole run. This is
+        //   3. no direct text, >= 2 content-bearing elements (anything but an
+        //      empty shell) and readable text in at least one of them (see
+        //      `isMergeableRun`) → one unit spanning the whole run. This is
         //      what makes `<div><span>Hello </span><span>world</span></div>` a
         //      single sentence-sized request instead of one request per span.
-        //      One element that is neither is enough to disqualify the run — an
-        //      `<img>` or a nested block between two spans means the run is page
-        //      structure, not one sentence. Empty shells are neutral: they do
-        //      not count toward the two (a lone text-bearing element next to
-        //      one is still criterion 2's unwrap), and they do not veto;
-        //   4. anything else → descend into the run's elements, each becoming a
-        //      container of its own.
+        //      Merge by default: an `<img>`, an inline `<code>` or an
+        //      inline-block between two spans sits in the sentence as an
+        //      opaque atom, the same as in a criterion-1 run. Empty shells do
+        //      not count toward the two, so a lone text-bearing element next to
+        //      one is still criterion 2's unwrap;
+        //   4. anything else (no readable text) → descend into the run's
+        //      elements, each becoming a container of its own.
         //
         // `curTranslated` (an adjacent .duo-translation) qualifies the run on
         // its own, so a re-scan can never descend into our own output and
@@ -728,15 +667,14 @@ export function segmentParagraph(container: UnitContainer): SegmentScan {
         // page and never produces that shape — the guard is the invariant, not
         // the workaround for one of the two paths.
         //
-        // Criterion 1 is deliberately NOT gated by the mergeable test: a run
-        // that owns its own sentence ("Use <a>the <b>new</b> API</a> now") is
-        // one paragraph by every reading, and re-cutting it would both split
-        // ordinary prose into three requests and change long-standing
-        // translation-cache keys.
+        // Criterion 1 asks nothing of the run's elements: a run that owns its
+        // own sentence ("Use <a>the <b>new</b> API</a> now") is one paragraph by
+        // every reading, and its serialization is a long-standing
+        // translation-cache key.
         //
         // The merge test sits behind the `||` short-circuit on purpose: the two
         // cheap flags answer for the overwhelming majority of runs, and this
-        // walks the run's whole subtree.
+        // walks the run's elements.
         const qualifies = curHasText || curTranslated || isMergeableRun(elementNodes);
         if (qualifies) {
             units.push({

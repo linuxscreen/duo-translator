@@ -125,8 +125,13 @@ export function isContainsValidTextElement(element: Node): boolean | undefined {
  *     typing, so their text must not qualify a run either;
  *   - the text test is `contentValid` (non-blank) rather than `contentVisible`
  *     (non-zero-width) — a whitespace-only run is not a paragraph.
+ *
+ * `pierceShadow` (default true) decides whether page shadow roots count. The
+ * question "does the reader see text in here?" includes them; the question
+ * "can a unit spanning this element read its text?" does not — a unit's
+ * serialization never crosses a shadow boundary (segments.ts `isMergeableRun`).
  */
-export function hasTranslatableText(node: Node): boolean {
+export function hasTranslatableText(node: Node, pierceShadow = true): boolean {
     const stack: Node[] = [node];
     while (stack.length > 0) {
         const cur = stack.pop()!;
@@ -148,6 +153,7 @@ export function hasTranslatableText(node: Node): boolean {
         // Nested components count too — the text a reader sees inside `node`
         // includes whatever its descendants render from their own roots. Our own
         // UI hosts answer null here and are never descended into.
+        if (!pierceShadow) continue;
         const shadow = pageShadowRootOf(el);
         if (shadow) stack.push(shadow);
     }

@@ -110,6 +110,27 @@ test.describe('@segments logical paragraphs (mocked providers)', () => {
         await expect(page.locator('#cited > b .duo-translation, #cited > span .duo-translation')).toHaveCount(0);
     });
 
+    test('a span-wrapped sentence threaded through inline <code> is ONE unit', async ({ page }) => {
+        await page.goto('/segments.html');
+
+        const translation = page.locator('#codeinline > .duo-translation');
+        await expect(translation).toHaveCount(1);
+        await expect(translation).toContainText('Code Implementation:');
+        await expect(translation).toContainText('codes/pipeline.py');
+        await expect(translation).toContainText('completely unchanged.');
+        // The old whitelist let each <code> veto the merge: one translation per span.
+        await expect(page.locator('#codeinline > span .duo-translation, #codeinline > b .duo-translation')).toHaveCount(0);
+    });
+
+    test('an inline-block <li> row is translated item by item', async ({ page }) => {
+        await page.goto('/segments.html');
+
+        await expect(page.locator('#crumbs li .duo-translation')).toHaveCount(2);
+        await expect(page.locator('#crumbs li').first().locator('.duo-translation')).toContainText('Getting started');
+        await expect(page.locator('#crumbs li').first().locator('.duo-translation')).not.toContainText('Installation');
+        await expect(page.locator('#crumbs > .duo-translation')).toHaveCount(0);
+    });
+
     test('restore removes all unit translations and keeps the original intact; re-translate restores them', async ({ page, serviceWorker }) => {
         await page.goto('/segments.html');
         await expect(page.locator('#mixed > .duo-translation')).toHaveCount(2);
