@@ -20,6 +20,12 @@ export interface TranslateRecorder {
     requests: number;
     /** Forget everything recorded so far (call right before the mutation). */
     reset(): void;
+    /**
+     * Hold every Google / Microsoft answer until the returned release is
+     * called. Requests are still recorded the moment they arrive, so a spec can
+     * wait for one to be in flight and change the page underneath it.
+     */
+    hold(): () => void;
 }
 
 /**
@@ -31,12 +37,21 @@ export interface TranslateRecorder {
  * Call once per context in `beforeEach`. The returned recorder is live.
  */
 export async function mockTranslateProviders(context: BrowserContext): Promise<TranslateRecorder> {
+    let gate: Promise<void> | null = null;
     const recorder: TranslateRecorder = {
         texts: [],
         requests: 0,
         reset() {
             this.texts.length = 0;
             this.requests = 0;
+        },
+        hold() {
+            let release!: () => void;
+            gate = new Promise<void>((resolve) => { release = resolve; });
+            return () => {
+                gate = null;
+                release();
+            };
         },
     };
     const record = (texts: string[]) => {
@@ -54,6 +69,7 @@ export async function mockTranslateProviders(context: BrowserContext): Promise<T
         record(texts);
         const translated = texts.map((t) => t.replace(/(<a i=\d+>)([^<>]+(<\/a>))/g, (_, sep, text) => `${sep}${ZH}${text}`));
         const langs = texts.map(() => 'en');
+        if (gate) await gate;
         await route.fulfill({
             status: 200,
             contentType: 'application/json',
@@ -76,6 +92,7 @@ export async function mockTranslateProviders(context: BrowserContext): Promise<T
             translations: [{ text: text.replace(/(^|>)([^<>]+)/g, (_, sep, inner) => `${sep}${ZH}${inner}`) }],
             detectedLanguage: { language: 'en', score: 1 },
         }));
+        if (gate) await gate;
         await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     });
 

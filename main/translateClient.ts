@@ -1,4 +1,4 @@
-import { ACTION, AI_PREFIX, AI_REQUEST_TIMEOUT, APP_NAME_WITH_SUFFIX, CONFIG_KEY, EXCLUDE_CHILD_ELEMENT_TAGS, API_REQUEST_TIMEOUT, TRANSLATE_SERVICE, VIEW_STRATEGY } from "@/main/constants";
+import { ACTION, AI_PREFIX, AI_REQUEST_TIMEOUT, APP_NAME_WITH_SUFFIX, CONFIG_KEY, EXCLUDE_CHILD_ELEMENT_TAGS, API_REQUEST_TIMEOUT, TRANSLATE_INDICATOR_TAG, TRANSLATE_SERVICE, VIEW_STRATEGY } from "@/main/constants";
 import { sendMessageToBackgroundOrThrow } from "../utils/message";
 import { abortableRequest } from "@/utils/abortableRequest";
 import { ERROR_SCOPE, reportRequestError } from "@/main/errorReport";
@@ -416,6 +416,17 @@ export async function getTranslateResult(
             // preprocessing/translation of the copy needs no node scoping.
             copy = document.createElement("span");
             for (const node of unit.nodes) copy.appendChild(node.cloneNode(true));
+            // The copy IS the translation-to-be, so nothing we put into the
+            // page belongs in it: a translating indicator, or a translation
+            // and its divide, nested inside one of the unit's elements. None
+            // of them can be there while units do not overlap — but when one
+            // inner container's request was still out as its parent's run
+            // swallowed it (content.ts dropSwallowedMarks), its spinner sat
+            // inside the run and was cloned into the parent's translation,
+            // where nothing would ever take it down. A nested translation
+            // would be serialized from here as source and translated again.
+            // Stripped from the clone only; the page is not touched.
+            for (const own of copy.querySelectorAll(`${TRANSLATE_INDICATOR_TAG}, .duo-translation, .duo-divide`)) own.remove();
             element = copy;
             nodes = undefined;
         } else {

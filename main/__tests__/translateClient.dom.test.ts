@@ -176,6 +176,29 @@ describe("getTranslateResult (DOUBLE)", () => {
         // Original paragraph text is untouched at this stage.
         expect(p.textContent).toBe("Hello");
     });
+
+    it("leaves our own nodes nested in the unit out of the copy and out of the request", async () => {
+        // An inner container's spinner and an inner translation, sitting in
+        // the run when a parent swallowed it mid-flight (dropSwallowedMarks).
+        document.body.innerHTML =
+            '<p><strong>Flutter<duo-loading><span class="duo-loading-dot"></span></duo-loading>' +
+            '<span class="duo-divide">  </span><span class="duo-translation">old</span></strong> is a framework.</p>';
+        const p = document.body.querySelector("p")!;
+        let sent: string[] = [];
+        registerFake((texts) => {
+            sent = texts;
+            return texts.map(() => new TranslateResult("<b0>弗</b0>是框架", "en", 1));
+        });
+
+        const results = await getTranslateResult("fake", [p], "zh-CN", VIEW_STRATEGY.DOUBLE);
+
+        expect(sent.join("")).not.toContain("old");
+        const copy = results[0].translatedCopyElement!;
+        expect(copy.querySelector("duo-loading, .duo-translation, .duo-divide")).toBeNull();
+        // The page keeps them: only the clone is cleaned.
+        expect(p.querySelector("duo-loading")).not.toBeNull();
+        expect(p.querySelector(".duo-translation")).not.toBeNull();
+    });
 });
 
 // ---------------------------------------------------------------------------

@@ -80,6 +80,7 @@ import {
     needsTranslateParagraphs,
     resetNoTranslateMarks,
     sweepDetachedParagraphMarks,
+    unmarkParagraph,
 } from "@/main/dom/paragraphMarks";
 import { isRenderedScript, isSegmentBoundary, segmentParagraph, type TranslationUnit, type UnitContainer, type UnitRange } from "@/main/dom/segments";
 import { containersFor, observeContainer, resetObserveTargets, unobserveContainer } from "@/main/dom/observeTargets";
@@ -927,6 +928,10 @@ export async function content() {
         // characterDataOldValue: true,
     };
     let domObserved = false;
+    // Children the marking scan descended into the last time it segmented their
+    // parent — the provisional half of the unit model. See dropSwallowedMarks.
+    // Declared here with the rest of the observer state for the same TDZ reason.
+    const descendedChildren = new WeakSet<Element>();
     const ROOT_COMPACT_THRESHOLD = 32;
     let forgottenRootCount = 0;
 
@@ -3027,6 +3032,48 @@ export async function content() {
         })
     }
 
+    /**
+     * Unmark every paragraph at or under `node`, taking its translation and its
+     * bookkeeping down with it. Called by the marking scan for a child that one
+     * of its parent's runs has just swallowed.
+     *
+     * Descending into a child is provisional. Criteria 2 and 4 of
+     * `segmentParagraph` descend only because the parent's run did not qualify
+     * *right now*, and a streamed page changes that: ChatGPT renders
+     * `<p><span><strong>Flutter</strong></span></p>` first (lone wrapper →
+     * unwrap → `<strong>` becomes a paragraph), then appends the rest of the
+     * sentence to the `<p>` — which is now a unit whose run contains the
+     * `<strong>`. Marks only ever went away when their node was detached, so the
+     * `<strong>` stayed a paragraph of its own: "Flutter" translated alone, and
+     * in DOUBLE the `<p>`'s copy cloned that translation and sent it to the
+     * provider a second time. Merging by default made the transition more
+     * common, not less: Gemini streams a sentence span by span, and the second
+     * span is what tips the `<p>` into a unit. It happens with page translation
+     * OFF too — the scan marks regardless — and surfaces as soon as it is
+     * turned on.
+     *
+     * Light DOM only. A mark inside a shadow root under `node` is a separate
+     * tree the run's serialization never reads, so it does not overlap anything
+     * and stays.
+     *
+     * A request in flight for one of these containers is not cancelled here;
+     * `translateUnits` drops its result on arrival, because the container is no
+     * longer a paragraph.
+     */
+    async function dropSwallowedMarks(node: HTMLElement) {
+        const stale: HTMLElement[] = []
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT)
+        for (let cur: Node | null = node; cur; cur = walker.nextNode()) {
+            if (isParagraph(cur)) stale.push(cur as HTMLElement)
+        }
+        for (const container of stale) {
+            await restoreOriginalParagraphElement(container)
+            unobserveContainer(intersectionObserver, container)
+            paragraphElementMap.delete(container)
+            unmarkParagraph(container)
+        }
+    }
+
     async function restoreOriginalParagraphElement(element: UnitContainer) {
         const records = duoTranslatedElementMap.get(element)
         if (records) {
@@ -3408,6 +3455,20 @@ export async function content() {
                 // block children, so the mixed flag, the collect decision and the
                 // descent list all have to be recomputed from the live DOM.
                 const seg = segmentParagraph(el);
+                // A child the last segmentation of `el` descended into, that one
+                // of `el`'s runs now swallows: whatever the scan marked beneath it
+                // back then now overlaps the run. Dropped BEFORE `el` is marked
+                // and collected, so the run is serialized from a page our own
+                // output has already left. Only children carrying the flag are
+                // looked into, so a scan that changes nothing pays one WeakSet
+                // probe per run element — see dropSwallowedMarks.
+                for (const unit of seg.units) {
+                    for (const node of unit.nodes) {
+                        if (node.nodeType !== Node.ELEMENT_NODE || !descendedChildren.has(node as Element)) continue;
+                        descendedChildren.delete(node as Element);
+                        await dropSwallowedMarks(node as HTMLElement);
+                    }
+                }
                 // An existing mark is kept alive even when the element momentarily
                 // has no qualifying run (its text may be mid-mutation): dropping it
                 // would strand the bookkeeping keyed by this container. Refreshing
@@ -3428,6 +3489,7 @@ export async function content() {
                 // the root, and parentElement would reject every one of them.
                 for (let j = seg.descendChildren.length - 1; j >= 0; j--) {
                     const child = seg.descendChildren[j];
+                    descendedChildren.add(child);
                     if (child.parentNode === el) {
                         stack.push({ node: child, notTranslate: nt, inInclude: inc, depth: depth + 1 });
                     }
@@ -3665,6 +3727,11 @@ export async function content() {
          */
         staleOnly = false,
     ) {
+        // Paragraphs only. A container queued before the marking scan took its
+        // mark down — an IntersectionObserver batch collected in the meantime,
+        // see dropSwallowedMarks — would otherwise come back as the very
+        // overlapping unit that was just removed.
+        elements = elements.filter(e => isParagraph(e))
         if (elements.length == 0) {
             return
         }
@@ -3737,7 +3804,9 @@ export async function content() {
         const replacements = new Map<TranslationUnit, UnitReplacement>()
         for (const stale of failedUnits) {
             const container = stale.container
-            if (!container.isConnected) continue
+            // Unmarked since it failed: a run of an ancestor swallowed it (see
+            // dropSwallowedMarks), and the ancestor translates that text now.
+            if (!container.isConnected || !isParagraph(container)) continue
             const range = unitRangeOf(stale)
             let matched: TranslationUnit | null = null
             let alreadyTranslated = false
@@ -3914,6 +3983,9 @@ export async function content() {
             const companionUnits = filterLanguages && needsCompanionDetect(service)
                 ? undeterminedUnits
                 : []
+            // Which containers were paragraphs when the batch left — see the
+            // filter right after the provider answers.
+            const markedBefore = new Set(units.map(u => u.container).filter(c => isParagraph(c)))
             const [translateResults, companionLangs] = await Promise.all([
                 getTranslateResult(service, units, targetLanguage, viewStrategyCopy, controller?.signal, sourceTextOf),
                 companionUnits.length > 0
@@ -3921,6 +3993,23 @@ export async function content() {
                     : Promise.resolve<string[]>([]),
             ])
             if (!translateResults || translateResults.length === 0) {
+                return
+            }
+            // A container can stop being a paragraph while its request is out:
+            // the marking scan found a run of an ancestor swallowing it
+            // (dropSwallowedMarks), or the page detached it. Writing the result
+            // now would put back exactly the overlapping unit that was just
+            // taken down — "Flutter" translated inside a sentence that is about
+            // to be translated whole. Only containers that WERE paragraphs when
+            // the batch left are checked, so nothing that translates a
+            // non-paragraph is affected. Before SINGLE overwrites anything.
+            for (let i = translateResults.length - 1; i >= 0; i--) {
+                const container = translateResults[i].unit?.container
+                if (container && markedBefore.has(container) && !isParagraph(container)) {
+                    translateResults.splice(i, 1)
+                }
+            }
+            if (translateResults.length === 0) {
                 return
             }
 

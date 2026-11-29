@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Duo Translator e2e — streaming</title>
+</head>
+<body>
+    <h1>Streamed answer fixture</h1>
+    <!-- Translated on load: the sync point that the content script is up. -->
+    <p id="ready">This paragraph is here from the start and proves the page was scanned.</p>
+    <!-- The specs stream paragraphs into this container the way a chat UI
+         renders an answer: a paragraph appears with only its first inline
+         piece, and the rest of the sentence arrives later. -->
+    <article id="answer"></article>
+</body>
+</html>

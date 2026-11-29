@@ -43,6 +43,15 @@ export function markParagraph(el: UnitContainer, needsTranslate: boolean, mixed 
     marks.set(el, { needsTranslate, mixed });
 }
 
+/**
+ * Forget one paragraph mark: a container that a run of one of its ancestors has
+ * since swallowed (content.ts `dropSwallowedMarks`). Every other removal is the
+ * detach sweep or a full clear.
+ */
+export function unmarkParagraph(el: UnitContainer): void {
+    marks.delete(el);
+}
+
 export function isParagraph(el: Node): boolean {
     return marks.has(el as UnitContainer);
 }
