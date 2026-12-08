@@ -758,11 +758,53 @@ export async function content() {
      * answer this on its own.
      */
     function planUnit(unit: TranslationUnit) {
-        return planUnitCoverage<DuoUnitRecord, TranslateResult>(
+        const plan = planUnitCoverage<DuoUnitRecord, TranslateResult>(
             unit,
             duoTranslatedElementMap.get(unit.container),
             translatedElementMap.get(unit.container),
         )
+        if (plan.action === "replace" && plan.duo && !plan.single && rebindUnreworded(unit, plan.duo)) {
+            return { action: "skip" } as const
+        }
+        return plan
+    }
+
+    /**
+     * DOUBLE: a run the page rebuilt out of different nodes but with the very
+     * words it was translated from. The record is pointed at the run's current
+     * nodes and the translation stays; true when that happened.
+     *
+     * The structural comparison sees new nodes and calls the run changed, but
+     * the translation next to it is still exactly right. Gemini ends every
+     * answer this way: its last pass unwraps the per-word spans of each
+     * paragraph and joins the text nodes, and every paragraph used to go to the
+     * provider again with the words it had already been translated from — one
+     * request per paragraph, and a translating indicator flashing on each.
+     *
+     * Only where the translation is still on the page, inside this run's range:
+     * anywhere else it would no longer read as this run's. Not on the
+     * <duo-span> fallback, whose wrappers hold the run's text and are rebuilt
+     * by a replacement (planContainerUnits).
+     *
+     * A side effect inside a planning function, on purpose: it leaves the
+     * record naming the run exactly, so every later plan of the run is `skip`
+     * on the cheap structural path, whoever asks first.
+     */
+    function rebindUnreworded(unit: TranslationUnit, record: DuoUnitRecord): boolean {
+        if (record.texts.length > 0 || !record.translation.isConnected) return false
+        const range = unitRangeOf(unit)
+        if (!nodesInRange(unit.container, range).includes(record.translation)) return false
+        const current = getTextNodesAndTextOfNodes(unit.nodes)
+        if (comparableText(current.text) !== record.source) return false
+        record.covered = current.textNodes
+        record.range = range
+        // The original side's ranges sat in nodes the page has since dropped.
+        if (record.sentences) {
+            const translated = getTextNodesAndText(record.translation)
+            const aligned = alignUnitSentences(current, translated)
+            record.sentences = aligned ? sentenceRangesOf(current, translated, aligned) : null
+        }
+        return true
     }
 
     /** Does this unit still have to go to a provider — freshly or again? */
