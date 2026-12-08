@@ -2488,8 +2488,41 @@ export async function content() {
             if (before.isConnected || !after.isConnected || before.tagName !== after.tagName) continue
             for (const container of carriedContainersIn(before)) {
                 const copy = container === before ? after : counterpartIn(before, after, container as Element)
-                if (copy) carryOver(container, copy)
+                if (!copy) continue
+                carryScanRelations(before, container as Element, copy)
+                carryOver(container, copy)
             }
+        }
+    }
+
+    /**
+     * Hand the marking scan's own relation to a replaced element — "descended
+     * into it because its line was not one unit yet" — to the copy, for the
+     * container and each of its ancestors up to the replaced root.
+     *
+     * Without it the copy reads as a paragraph in its own right. A streamed
+     * paragraph's first piece (Gemini's bold lead word, or the lone first span
+     * of its opening sentence) is translated on its own, and the translating
+     * indicator or the translation inside it makes the page replace it on every
+     * render pass; when the rest of the sentence arrives, the parent's run
+     * swallows the copy, but dropSwallowedMarks only recognises a child the
+     * scan descended into — so the piece kept its own translation and the
+     * sentence got a second one next to it (and parkIfChanging, asking
+     * inlineParentOf, stopped holding the piece back while its line was still
+     * being written).
+     */
+    function carryScanRelations(before: Element, node: Element, copy: Element) {
+        let cur: Element | null = node
+        let twin: Element | null = copy
+        while (cur && twin) {
+            if (descendedChildren.has(cur)) descendedChildren.add(twin)
+            const parent = inlineParentOf.get(cur)
+            // Inside the replaced subtree the parent was replaced too; its copy
+            // is the twin's parent (counterpartIn walks the same positions).
+            if (parent) inlineParentOf.set(twin, cur === before ? parent : twin.parentElement ?? parent)
+            if (cur === before) break
+            cur = cur.parentElement
+            twin = twin.parentElement
         }
     }
 
