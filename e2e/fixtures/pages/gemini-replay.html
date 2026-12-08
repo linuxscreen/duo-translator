@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Gemini replay</title>
+    <style>
+        body { font: 16px/1.6 sans-serif; max-width: 760px; margin: 20px auto; }
+        table { border-collapse: collapse; }
+        td, th { border: 1px solid #ccc; padding: 4px 8px; }
+        /* Gemini's own reveal rules, as served by gemini.google.com (Angular scoping dropped). */
+        .markdown.animate .animating {
+            animation-name: fade-in-text;
+            animation-duration: var(--animation-duration);
+            animation-timing-function: var(--fade-animation-function);
+            animation-fill-mode: forwards;
+            animation-iteration-count: 1;
+        }
+        .markdown.animate .pending { display: none; }
+        @keyframes fade-in-text { 0% { opacity: 0; } to { opacity: 1; } }
+    </style>
+    <script src="gemini-renderer.js"></script>
+</head>
+<body>
+    <p id="ready">This page replays one answer recorded on Gemini, pass by pass, through a port of its renderer.</p>
+    <message-content id="answer"></message-content>
+    <script src="gemini-replay.js"></script>
+</body>
+</html>
