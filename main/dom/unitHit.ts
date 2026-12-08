@@ -44,7 +44,7 @@ export function siblingSkippingIndicators(node: ChildNode | null, dir: "next" | 
  * run's own text in those, so they are unit *content* and must keep counting as
  * such.
  */
-function isOwnUnitOutput(node: ChildNode): boolean {
+export function isOwnUnitOutput(node: Node): boolean {
     if (isTranslateIndicator(node)) return true;
     const classList = (node as Element).classList;
     return !!classList && (classList.contains("duo-divide") || classList.contains("duo-translation"));

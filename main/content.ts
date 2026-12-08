@@ -1,5 +1,5 @@
 import { alignSentenceBlocks, splitSentence, wrapTextNode2Span } from "@/main/dom/sentence";
-import { TAB_ACTION, TRANSLATE_STATUS_KEY, CONFIG_KEY, DB_ACTION, TRANSLATE_SERVICE, DOMAIN_STRATEGY, TRANSLATE_ACTION, ACTION, STORAGE_ACTION, VIEW_STRATEGY, DEFAULT_STRATEGY, ELEMENT_STATUS, APP_NAME, APP_NAME_WITH_SUFFIX, DEFAULT_VALUE, STATUS_SUCCESS, CONFIG_VALUE_TO_KEY, LANGUAGES_MAP, IS_FIREFOX, browserTargetLanguage, FLOAT_BALL_STYLE, EXTENSION_INVALID_CONTEXT_MSG, STYLE_BLUR, TRANSLATING_ANIMATION, IS_MAC } from "./constants";
+import { TAB_ACTION, TRANSLATE_STATUS_KEY, CONFIG_KEY, DB_ACTION, TRANSLATE_SERVICE, DOMAIN_STRATEGY, TRANSLATE_ACTION, ACTION, STORAGE_ACTION, VIEW_STRATEGY, DEFAULT_STRATEGY, ELEMENT_STATUS, APP_NAME, APP_NAME_WITH_SUFFIX, DEFAULT_VALUE, STATUS_SUCCESS, CONFIG_VALUE_TO_KEY, LANGUAGES_MAP, IS_FIREFOX, browserTargetLanguage, FLOAT_BALL_STYLE, EXTENSION_INVALID_CONTEXT_MSG, STYLE_BLUR, TRANSLATING_ANIMATION, IS_MAC, TRANSLATE_INDICATOR_TAG } from "./constants";
 import { restore, translateParams, getTranslateResult, translate, TranslateResult, detectTextsLanguages } from "./translateClient";
 import { buildNoTranslateLanguageSet, isNoTranslateLanguage } from "./noTranslateLanguage";
 import {
@@ -66,7 +66,7 @@ import {
 } from "@/main/siteRules/siteRuleClient";
 import { compileSelectorList } from "@/main/siteRules/selectors";
 import { EMPTY_CANDIDATES, EMPTY_COMPILED, type CompiledSiteRules, type SiteRuleCandidates } from "@/main/siteRules/types";
-import { isEditable, isNotMarkElement, isNotTranslateElement, isOwnNoTranslateElement } from "@/main/dom/predicates";
+import { isEditable, isNotMarkElement, isNotTranslateElement, isOwnNoTranslateElement, isTranslateIndicator } from "@/main/dom/predicates";
 import { getTextNodesAndText, getTextNodesAndTextOfNodes, isContainsValidTextElement, removeDuoClassAndAttribute, removeTextNodes } from "@/main/dom/textNodes";
 import {
     allParagraphs,
@@ -106,8 +106,9 @@ import {
 // Type-only + one const: the progress bar surface itself is loaded lazily (see
 // onBuiltinAiDownloadProgress), so this adds no weight to the content bundle.
 import { BUILTIN_AI_MODEL_DOWNLOADING, type BuiltinAiDownloadProgress } from "@/main/builtinAi/types";
-import { directChildOf, nodesInRange, rangeContains, resolveCandidateAtPoint, siblingSkippingIndicators, unitRangeOf } from "@/main/dom/unitHit";
-import { planUnit as planUnitCoverage } from "@/main/dom/unitCoverage";
+import { directChildOf, isOwnUnitOutput, nodesInRange, rangeContains, resolveCandidateAtPoint, siblingSkippingIndicators, unitRangeOf } from "@/main/dom/unitHit";
+import { createSettleTracker } from "@/main/dom/settle";
+import { matchRecord, planUnit as planUnitCoverage, type RecordMatch } from "@/main/dom/unitCoverage";
 import {
     buildSentenceRanges,
     clearSentenceHighlight,
@@ -722,11 +723,31 @@ export async function content() {
          * paths and is never written back.
          */
         covered: Text[]
+        /**
+         * The run's words as they went to the provider, whitespace collapsed
+         * (`comparableText`). What tells a page that rewrote a text node with
+         * the very words it already held — Gemini re-assigns the text of a
+         * whole answer in its last render pass — from one that changed them,
+         * and a rebuilt run from a different one.
+         */
+        source: string
     }
     let duoTranslatedElementMap = new Map<UnitContainer, DuoUnitRecord[]>()
 
     /** The bookkeeping a re-translation of a unit supersedes, per view. */
     type UnitReplacement = { duo?: DuoUnitRecord, single?: TranslateResult }
+
+    /** One translateUnits batch, as seen by the containers it stands for. */
+    interface Flight {
+        /** The batch's own guard list: a copy joins it, so the batch's cleanup releases it too. */
+        guards: Node[]
+        /** Until the provider answers; afterwards a record under a copy is our own write-back. */
+        awaiting: boolean
+        /** Container the batch was sent for → the latest copy the page put in its place. */
+        successors: Map<UnitContainer, UnitContainer>
+        /** DOUBLE: the answer is written next to the run, so it can be written next to a copy. */
+        double: boolean
+    }
 
     /**
      * What this unit needs: a first translation, nothing, or a re-translation
@@ -905,6 +926,51 @@ export async function content() {
     // per removed node, see that function.
     let detachSweepPending = false;
 
+    // ===== Settling: content the page is still writing =====
+    //
+    // A streamed answer is translated once it stops moving, not once per step
+    // — see main/dom/settle.ts for the rule and the measurements behind it.
+    // Activity is noted per batch by the observer, keyed by the paragraph the
+    // change belongs to; the gates (parkIfChanging) sit where a container is
+    // handed to the IntersectionObserver, where a batch goes to the provider,
+    // and where an in-place text change is repaired. Explicit gestures on one
+    // paragraph do not wait.
+    let settle = createSettleTracker();
+    /** Containers held back until their content goes quiet → the timer that comes back for each. */
+    const settling = new Map<UnitContainer, number>();
+    /**
+     * Containers whose translation request is out right now — the stretch of a
+     * batch between guarding its containers and the provider's answer. The
+     * guard drops every record under them, which used to include the page's
+     * own changes: a paragraph that kept streaming while its first state was
+     * being translated lost those steps, and with them its final text when
+     * nothing changed after the request landed. Records arriving in this
+     * stretch are now held (heldRoots) and replayed once it ends.
+     */
+    const awaitingProvider = new Set<UnitContainer>();
+    /** Mutation roots that arrived under an `awaitingProvider` container. */
+    const heldRoots = new Set<UnitContainer>();
+    /**
+     * Every container a batch in flight currently stands for → that batch,
+     * and the container it was sent for (`head`). A container the page
+     * replaces with a copy of itself hands its place here to the copy, so the
+     * answer lands in the copy — see carryOverReplacedContainers.
+     */
+    const inFlight = new Map<UnitContainer, { flight: Flight, head: UnitContainer }>();
+    /**
+     * Paragraphs whose text the page rewrote in place (characterData) → each
+     * text node it rewrote, with what it wrote. Structural planning cannot see
+     * a content change (planUnit compares nodes, not text), so a translated
+     * paragraph in here is re-translated by refreshRewrittenParagraphs — as a
+     * replacement in DOUBLE, through a restore otherwise.
+     *
+     * The value is read when the record arrives, not when the repair runs: by
+     * then a SINGLE write-back may have put our translation over the page's
+     * text (a step streamed in while the request was out), and the repair
+     * would take our own output for the page's and send it to the provider.
+     */
+    const rewrittenText = new Map<UnitContainer, Map<Text, string>>();
+
     // ===== Observer state =====
     //
     // Declared HERE, in content()'s first synchronous pass — NOT next to
@@ -932,43 +998,55 @@ export async function content() {
     // parent — the provisional half of the unit model. See dropSwallowedMarks.
     // Declared here with the rest of the observer state for the same TDZ reason.
     const descendedChildren = new WeakSet<Element>();
+    // The subset descended into out of an INLINE run (criteria 2/4 — see
+    // SegmentScan.runChildren) → the element whose run it was. Their
+    // separateness lasts only until that run qualifies, so the settle gate and
+    // the IntersectionObserver hand-off ask the parent too. Block children are
+    // deliberately not in here: an answer container receiving its next
+    // paragraph says nothing about the finished ones (main/dom/settle.ts).
+    const inlineParentOf = new WeakMap<Element, UnitContainer>();
     const ROOT_COMPACT_THRESHOLD = 32;
     let forgottenRootCount = 0;
 
     //#region observer
     const observer = new MutationObserver(async mutations => {
+        // Paragraphs this batch changed, noted once each after the loop: the
+        // settle tracker counts batches, and one render step is often dozens
+        // of records against the same paragraph.
+        const changed = new Set<UnitContainer>();
+        // Containers the PAGE took one of our translations out of.
+        let stripped: Set<UnitContainer> | undefined;
+        // Page records that swap nodes out for others in one go.
+        let replaced: MutationRecord[] | undefined;
         for (const mutation of mutations) {
             if (mutation.type === 'characterData') {
-                // continue
                 if (mutation.target.nodeType !== Node.TEXT_NODE) continue
-                let target = mutation.target as Text
+                const target = mutation.target as Text
+                // Our own write: SINGLE write-back and the restore paths guard
+                // the text nodes they rewrite one by one.
                 if (ignoreMutationElements.has(target)) continue
-                // return
-                // if (target.length <= 5) continue // for debug
-                // console.debug('characterData', mutation);
                 // parentNode, not parentElement: a text node directly under a
                 // ShadowRoot has no parent element, and the mutation would be
                 // dropped before the walk even started.
-                let p = closestNeedsTranslate(target.parentNode)
-                if (!p) continue
-                if (isIgnoreMutationElement(p)) continue
-
-                let text = target.textContent
-
-                let translateStatus = duoTranslatedElementMap.has(p) || translatedElementMap.has(p)
-                restoreOriginalParagraphElement(p).then(() => {
-                    // probably get old original text
-                    if (target.textContent != text) {
-                        ignoreMutationElements.add(target)
-                        target.textContent = text
-                        Promise.resolve().then(() => {
-                            ignoreMutationElements.delete(target)
-                        })
-                    }
-                    if (translateStatus) {
-                        translateParagraphElements([p])
-                    }
-                })
+                const anchor = target.parentNode as UnitContainer | null
+                if (!anchor) continue
+                const { guard, owner } = traceMutation(anchor)
+                // Text outside every paragraph has nothing translated to keep
+                // in step with, as before.
+                if (!owner) continue
+                if (guard && !awaitingProvider.has(guard as UnitContainer)) continue
+                changed.add(owner)
+                // Repaired once the paragraph goes quiet, not per step — this is
+                // ChatGPT's main channel (the last text node grows in place),
+                // and it used to restore and re-translate on every one of them.
+                let texts = rewrittenText.get(owner)
+                if (!texts) rewrittenText.set(owner, texts = new Map())
+                texts.set(target, target.data)
+                // Queued as well: text arriving in an empty node can change the
+                // segmentation (criterion 1 starts to fire), and the rescan is
+                // what lands the paragraph at the gate.
+                if (guard) heldRoots.add(anchor)
+                else pendingMarkRoots.add(anchor)
                 continue
             }
             // A ShadowRoot is a valid mutation target (we observe each root
@@ -992,15 +1070,42 @@ export async function content() {
                 continue;
             }
 
-            // Cheap structural skip — bail before queueing.
-            if (isIgnoreMutationElement(target)) continue;
-            // console.debug('mutation target', target);
-            // console.debug('start mutation');
+            const { guard, owner } = traceMutation(target);
+            const ours = isOwnUnitOutputRecord(mutation);
+            if (guard) {
+                // Under a container we are writing to: our own output, dropped
+                // as before — unless the container is only waiting for its
+                // provider, in which case anything but our indicator is the
+                // page, and is held until the request lands.
+                if (!awaitingProvider.has(guard as UnitContainer) || ours) continue;
+                if (swapsNodes(mutation)) (replaced ??= []).push(mutation);
+                if (owner) changed.add(owner);
+                if (mutation.removedNodes.length > 0) detachSweepPending = true;
+                heldRoots.add(target);
+                continue;
+            }
+            // Unguarded, so not our own write: the page removed a translation
+            // of ours — see reattachStrippedTranslations.
+            if (removesTranslation(mutation)) (stripped ??= new Set()).add(target);
+            if (!ours && swapsNodes(mutation)) (replaced ??= []).push(mutation);
+            // A change to a node no paragraph encloses yet is noted on the node
+            // itself: a streamed paragraph is changed several times before the
+            // first scan marks it, and those steps are what lets the gate
+            // recognize it on its very first trip to the provider.
+            if (!ours) changed.add(owner ?? target);
             // Removals are only *flagged* here. Cleaning them up per removed
             // node was the single most expensive thing this extension did — see
             // sweepDetachedBookkeeping.
             if (mutation.removedNodes.length > 0) detachSweepPending = true;
             pendingMarkRoots.add(target);
+        }
+        // Here, in the observer's microtask — before the browser paints the
+        // removal — or the user sees every one of these translations blink.
+        if (replaced) for (const mutation of replaced) carryOverReplacedContainers(mutation);
+        if (stripped) for (const container of stripped) reattachStrippedTranslations(container);
+        if (changed.size > 0) {
+            const now = performance.now();
+            for (const owner of changed) settle.note(owner, now);
         }
         if (pendingMarkRoots.size > 0 || detachSweepPending) scheduleMutationProcess();
     });
@@ -1044,7 +1149,41 @@ export async function content() {
      * translate/restore waits for it instead of racing its write-back.
      */
     function trackParagraphTranslation(elements: UnitContainer[], staleOnly = false) {
-        const task = translateParagraphElements(elements, undefined, staleOnly)
+        // Content the page is still writing waits until it goes quiet. An
+        // IntersectionObserver batch can carry one: the observer delivers
+        // asynchronously, and a streamed paragraph starts changing again right
+        // after the scan that handed it over.
+        elements = elements.filter(el => {
+            // Delivered because it just became visible — and what made it
+            // visible may be what makes its line one unit. Showing an element
+            // is a style change, which produces no mutation record, so this
+            // delivery is the only notice we get: Gemini fades a streamed
+            // paragraph in chunk by chunk by flipping the class of hidden
+            // spans, and each chunk used to be translated on its own as it
+            // appeared. Re-scanning the parent merges them instead, and takes
+            // this piece's mark down on the way.
+            if (swallowedByParentRun(el)) {
+                const parent = inlineParentOf.get(el as Element)!
+                pendingMarkRoots.add(parent)
+                scheduleMutationProcess()
+            } else if (!parkIfChanging(el)) {
+                return true
+            }
+            if (!staleOnly) {
+                // Handed back, unobserved: the wake-up's rescan observes it
+                // afresh, and an element that stayed observed would never be
+                // delivered again — IntersectionObserver only reports changes.
+                paragraphElementMap.set(el, ELEMENT_STATUS.ORIGINAL)
+                unobserveContainer(intersectionObserver, el)
+            }
+            return false
+        })
+        if (elements.length === 0) return Promise.resolve()
+        return trackTranslationTask(translateParagraphElements(elements, undefined, staleOnly))
+    }
+
+    /** Register a translation batch so a whole-page translate/restore waits for it. */
+    function trackTranslationTask(task: Promise<void>) {
         pendingTranslateParagraphElementsTask.add(task)
         task.finally(() => {
             pendingTranslateParagraphElementsTask.delete(task)
@@ -1951,7 +2090,13 @@ export async function content() {
                     // isConnected check at every yield boundary so we drop nodes the page
                     // already removed during our wait.
                     if (!root.isConnected) continue;
-                    if (isIgnoreMutationElement(root)) continue;
+                    const { guard } = traceMutation(root);
+                    if (guard) {
+                        // Queued before a request went out for its paragraph:
+                        // replayed when the request lands instead of lost.
+                        if (awaitingProvider.has(guard as UnitContainer)) heldRoots.add(root);
+                        continue;
+                    }
                     // console.debug("processPendingMutations root");
                     //
                     // Hand containers to the IntersectionObserver as the scan
@@ -1976,6 +2121,13 @@ export async function content() {
                         for (const ele of batch) {
                             if (handed.has(ele)) continue;
                             handed.add(ele);
+                            // Repaired by refreshRewrittenParagraphs below; a
+                            // structural pass would only plan it `skip`.
+                            if (awaitsTextRefresh(ele)) continue;
+                            // Still being written: the wake-up comes back with a
+                            // rescan, and handing it over now would only queue
+                            // the intermediate state.
+                            if (parkIfChanging(ele)) continue;
                             paragraphElementMap.set(ele, ELEMENT_STATUS.ORIGINAL);
                             observeContainer(intersectionObserver, ele);
                         }
@@ -1995,13 +2147,15 @@ export async function content() {
                         // the bookkeeping holds a handful of containers, while
                         // `collected` can be the whole page.
                         const stale = collected.filter(
-                            el => duoTranslatedElementMap.has(el) || translatedElementMap.has(el)
+                            el => (duoTranslatedElementMap.has(el) || translatedElementMap.has(el))
+                                && !awaitsTextRefresh(el)
                         )
                         if (stale.length > 0) trackParagraphTranslation(stale, true)
                         continue
                     }
                     observeCollected(collected);
                 }
+                refreshRewrittenParagraphs();
             }
         } finally {
             processingActive = false;
@@ -2009,6 +2163,192 @@ export async function content() {
             // in which a record could be dropped is as small as possible.
             compactRootObservations();
         }
+    }
+
+    /**
+     * Hold `container` back while the page is still writing it; true when it
+     * was held. The timer comes back once the content has been quiet long
+     * enough (main/dom/settle.ts) and re-queues the container as a mutation
+     * root, so the normal path — rescan, gate, IntersectionObserver or repair —
+     * picks it up with its final content. Idempotent: a container already
+     * waiting keeps its timer, which re-checks when it fires.
+     */
+    function parkIfChanging(container: UnitContainer): boolean {
+        const now = performance.now()
+        let wait = settle.delay(container, now)
+        // A piece the scan only split off because its line is not one unit
+        // YET: while that line is still being written, so is the piece. This
+        // is the first state of a streamed paragraph — Gemini's bold lead word
+        // with the rest of the sentence still hidden, ChatGPT's lone
+        // <span><strong> — which would otherwise go out on its own and be
+        // swallowed a moment later. Bounded, and only while each link still
+        // holds (the page may have moved the node since).
+        let child: Element = container as Element
+        for (let i = 0; i < 8; i++) {
+            const parent = inlineParentOf.get(child)
+            if (!parent || child.parentNode !== parent) break
+            wait = Math.max(wait, settle.delay(parent, now))
+            child = parent as Element
+        }
+        if (wait <= 0) return false
+        if (!settling.has(container)) {
+            settling.set(container, window.setTimeout(() => wakeSettled(container), wait))
+        }
+        return true
+    }
+
+    /**
+     * Would the parent's run, segmented now, contain `container`? Only asked of
+     * pieces split off an inline run (`inlineParentOf`), whose split was
+     * provisional to begin with.
+     */
+    function swallowedByParentRun(container: UnitContainer): boolean {
+        const parent = inlineParentOf.get(container as Element)
+        if (!parent || container.parentNode !== parent || !parent.isConnected) return false
+        return segmentParagraph(parent).units.some(unit => unit.nodes.includes(container as ChildNode))
+    }
+
+    function wakeSettled(container: UnitContainer) {
+        settling.delete(container)
+        if (!domObserved || !container.isConnected) return
+        // It changed again since the timer was armed: wait for the new deadline.
+        if (parkIfChanging(container)) return
+        pendingMarkRoots.add(container)
+        scheduleMutationProcess()
+    }
+
+    /** A translated paragraph whose text the page has rewritten in place since. */
+    function awaitsTextRefresh(container: UnitContainer): boolean {
+        return rewrittenText.has(container)
+            && (duoTranslatedElementMap.has(container) || translatedElementMap.has(container))
+    }
+
+    /**
+     * Bring translated paragraphs back in step with text the page rewrote in
+     * place. Run at the end of every wave, after the gates had their say.
+     *
+     * An entry stays until it can be acted on: while its paragraph is still
+     * being written (the wake-up queues a wave that returns here) or while its
+     * request is out (the release when it lands does the same). One without
+     * any translation to repair is dropped — the structural path gives it its
+     * first translation like any other paragraph.
+     */
+    function refreshRewrittenParagraphs() {
+        for (const [container, texts] of rewrittenText) {
+            if (!container.isConnected || !isParagraph(container)
+                || !(duoTranslatedElementMap.has(container) || translatedElementMap.has(container))) {
+                rewrittenText.delete(container)
+                continue
+            }
+            const { guard } = traceMutation(container)
+            if (guard) {
+                if (awaitingProvider.has(guard as UnitContainer)) heldRoots.add(container)
+                continue
+            }
+            if (parkIfChanging(container)) continue
+            rewrittenText.delete(container)
+            if (rewritesInPlace(container)) retranslateRewrittenInPlace(container, texts)
+            else void retranslateRewritten(container, texts)
+        }
+    }
+
+    /**
+     * Whether a rewritten container can be brought back in step without
+     * restoring it first: DOUBLE on the Highlight-API path, where the page's
+     * own text was never touched by us. SINGLE wrote its translation into the
+     * very nodes the page rewrites, and the <duo-span> fallback moved the run's
+     * text into its wrappers; both still go through the restore.
+     */
+    function rewritesInPlace(container: UnitContainer): boolean {
+        const records = duoTranslatedElementMap.get(container)
+        return !!records && !translatedElementMap.has(container) && records.every(r => r.texts.length === 0)
+    }
+
+    /**
+     * DOUBLE: translate what the page rewrote as a replacement — the old
+     * translation stays up until its successor is in, exactly as for a run
+     * the page grew — and leave alone a run whose words are still those it was
+     * translated from. Gemini re-assigns the text of every paragraph of an
+     * answer in its last render pass, mostly with the same words; the restore
+     * this used to go through took each translation down for a request's
+     * worth of time (250-300 ms measured, every paragraph).
+     *
+     * Also carries the container's structural changes: the scan left it to
+     * this repair (`awaitsTextRefresh`). New runs follow the page switch, as
+     * they would on the structural path — a paragraph translated by hand with
+     * the switch off only has its existing translations kept in step.
+     */
+    function retranslateRewrittenInPlace(container: UnitContainer, written: Map<Text, string>) {
+        const records = duoTranslatedElementMap.get(container) ?? []
+        const units: TranslationUnit[] = []
+        const replacements = new Map<TranslationUnit, UnitReplacement>()
+        for (const { unit, plan } of planContainerUnits(container)) {
+            if (plan.action === "replace") {
+                units.push(unit)
+                replacements.set(unit, { duo: plan.duo, single: plan.single })
+                continue
+            }
+            if (plan.action === "translate") {
+                if (translateStatus) units.push(unit)
+                continue
+            }
+            const record = records.find(r => matchRecord(unit, r) === "same")
+            if (!record || !record.covered.some(t => written.has(t))) continue
+            if (comparableText(getTextNodesAndTextOfNodes(unit.nodes).text) === record.source) continue
+            units.push(unit)
+            replacements.set(unit, { duo: record })
+        }
+        if (units.length === 0) return
+        trackTranslationTask(translateUnits(
+            units,
+            undefined,
+            translateStatus ? ERROR_SCOPE.PAGE_TRANSLATE : ERROR_SCOPE.PARAGRAPH_TRANSLATE,
+            replacements,
+        ))
+    }
+
+    /**
+     * SINGLE and the <duo-span> fallback: restore, then translate afresh. The
+     * original text briefly shows — avoiding it would take re-deriving the
+     * source of a node the page has overwritten after we did. It happens once
+     * per quiet paragraph, not once per streamed step.
+     */
+    async function retranslateRewritten(container: UnitContainer, written: Map<Text, string>) {
+        await restoreOriginalParagraphElement(container)
+        // Put back what the page wrote: the restore replays the source we
+        // recorded (SINGLE the text it overwrote, the highlight fallback the
+        // text it moved into its wrappers), which predates the page's edit.
+        for (const [text, data] of written) {
+            if (!text.isConnected || text.data === data) continue
+            ignoreMutationElements.add(text)
+            text.data = data
+            Promise.resolve().then(() => ignoreMutationElements.delete(text))
+        }
+        trackParagraphTranslation([container])
+    }
+
+    /**
+     * Replay the mutation roots held while requests were out. Called when a
+     * batch's guards come down; a root still under another batch's guard
+     * stays held for that one.
+     */
+    function releaseHeldRoots() {
+        if (heldRoots.size === 0) return
+        for (const root of heldRoots) {
+            if (isIgnoreMutationElement(root)) continue
+            heldRoots.delete(root)
+            if (root.isConnected) pendingMarkRoots.add(root)
+        }
+        if (pendingMarkRoots.size > 0) scheduleMutationProcess()
+    }
+
+    /** Forget everything the settle gates hold — the pipeline is being torn down. */
+    function resetSettling() {
+        for (const timer of settling.values()) clearTimeout(timer)
+        settling.clear()
+        heldRoots.clear()
+        rewrittenText.clear()
+        settle = createSettleTracker()
     }
 
     /**
@@ -2055,27 +2395,389 @@ export async function content() {
         // loop above covers them in practice — sweep them anyway rather than
         // depend on that, since a stranded record makes its container read as
         // "already translated" forever.
-        for (const el of duoTranslatedElementMap.keys()) if (!el.isConnected) drop(el);
+        for (const [el, records] of duoTranslatedElementMap) {
+            if (!el.isConnected) drop(el);
+            // The container stayed but the page took a translation out of it
+            // while we were not looking (the removal fell under a guard, so
+            // reattachStrippedTranslations never saw it).
+            else dropStrippedRecords(el, records);
+        }
         for (const el of translatedElementMap.keys()) if (!el.isConnected) drop(el);
     }
 
     function isIgnoreMutationElement(element: Node) {
-        // closest() is a native O(depth) walk — faster than the JS loop and
-        // catches the common UI-framework patterns in one shot.
-        // if (element.closest && element.closest(IGNORE_CONTAINER_SELECTOR)) return true;
-        //
+        return traceMutation(element).guard !== null
+    }
+
+    /**
+     * One climb answering both questions a mutation record raises: does it
+     * fall under a node we are writing to (`guard` — what
+     * isIgnoreMutationElement asks), and which paragraph does it belong to
+     * (`owner` — the nearest marked container, `node` included)?
+     *
+     * Fused because the guard walk climbs to <body> for every unguarded record
+     * anyway; the owner costs one more Map probe per level until it is found.
+     */
+    function traceMutation(node: Node): { guard: Node | null, owner: UnitContainer | null } {
+        let owner: UnitContainer | null = null
         // Climbs the composed ancestry: a guard set on a container outside the
         // component must still be seen from inside its shadow tree, or the
         // observer re-enters on our own writes and translate/restore loops.
-        // "BODY" stays the terminator (and, as before, is itself never tested),
-        // but the walk can now actually reach it from a shadow tree — with
-        // `parentElement` it stopped dead at the boundary.
-        for (let current: Node | null = element; current && current.nodeName !== "BODY"; current = parentOrHost(current)) {
-            if (ignoreMutationElements.has(current)) {
-                return true
-            }
+        // "BODY" stays the terminator (and, as before, is never tested for a
+        // guard), but the walk can now actually reach it from a shadow tree —
+        // with `parentElement` it stopped dead at the boundary.
+        for (let current: Node | null = node; current; current = parentOrHost(current)) {
+            if (!owner && isParagraph(current)) owner = current as UnitContainer
+            // <body> can hold a paragraph's runs (text straight in the body),
+            // so it may be the owner — but not a guard, as before.
+            if (current.nodeName === "BODY") break
+            if (ignoreMutationElements.has(current)) return { guard: current, owner }
+        }
+        return { guard: null, owner }
+    }
+
+    /** A childList record that takes one of our translations out of its container. */
+    function removesTranslation(mutation: MutationRecord): boolean {
+        const { removedNodes } = mutation
+        for (let i = 0; i < removedNodes.length; i++) {
+            if ((removedNodes[i] as Element).classList?.contains("duo-translation")) return true
         }
         return false
+    }
+
+    /** A childList record that takes nodes out and puts others in, in one go. */
+    function swapsNodes(mutation: MutationRecord): boolean {
+        return mutation.removedNodes.length > 0 && mutation.addedNodes.length > 0
+    }
+
+    /**
+     * Hand what a replaced element carried — the translations of its
+     * paragraphs, the requests out for them — over to the copy the page put in
+     * its place. In the observer's microtask, so the swap is never painted
+     * without them.
+     *
+     * Gemini's streaming renderer diffs every render pass against the page,
+     * and only `div` / `p` / `ul` / `ol` / `li` are diffed child by child.
+     * Every other element — headings, tables, cells — is kept only while it
+     * is node-for-node equal to its fresh render, and replaced
+     * (`old.replaceWith(new)`) as soon as it is not (measured 2026-12 in its
+     * renderer bundle). Our translation, and even our translating indicator,
+     * is what makes a heading unequal, so it was replaced on every pass of the
+     * answer: the translation left with the old element, the copy started over
+     * — indicator, request (a cache hit, or a duplicate of the one still out),
+     * translation — and the next pass took that away again. The heading
+     * blinked for as long as the answer streamed, and a first, uncached
+     * request never landed at all. Without our nodes Gemini keeps one heading
+     * element for the whole answer.
+     *
+     * Pairing is positional — the i-th element removed with the i-th added,
+     * same tag — which is what `replaceWith` produces, and a container deeper
+     * inside is found again by its position among the page's own children.
+     * Both only propose a pair; the words decide, so a wrong guess carries
+     * nothing over and the copy is translated like any new paragraph.
+     */
+    function carryOverReplacedContainers(mutation: MutationRecord) {
+        if (duoTranslatedElementMap.size === 0 && inFlight.size === 0) return
+        const removed = elementsAmong(mutation.removedNodes)
+        const added = elementsAmong(mutation.addedNodes)
+        const pairs = Math.min(removed.length, added.length)
+        for (let i = 0; i < pairs; i++) {
+            const before = removed[i]
+            const after = added[i]
+            // Moved rather than replaced, or replaced and already gone again.
+            if (before.isConnected || !after.isConnected || before.tagName !== after.tagName) continue
+            for (const container of carriedContainersIn(before)) {
+                const copy = container === before ? after : counterpartIn(before, after, container as Element)
+                if (copy) carryOver(container, copy)
+            }
+        }
+    }
+
+    function elementsAmong(nodes: NodeList): HTMLElement[] {
+        const out: HTMLElement[] = []
+        for (let i = 0; i < nodes.length; i++) {
+            if (nodes[i].nodeType === Node.ELEMENT_NODE) out.push(nodes[i] as HTMLElement)
+        }
+        return out
+    }
+
+    /**
+     * The containers in `root` (itself included) that hold a translation of
+     * ours or wait for one. Translations and indicators are direct children of
+     * their container, so one native query finds every candidate, and a
+     * subtree without any of ours costs nothing more.
+     */
+    function carriedContainersIn(root: HTMLElement): UnitContainer[] {
+        const out: UnitContainer[] = []
+        if (duoTranslatedElementMap.has(root) || inFlight.has(root)) out.push(root)
+        if (!root.firstElementChild) return out
+        for (const node of root.querySelectorAll(`.duo-translation, ${TRANSLATE_INDICATOR_TAG}`)) {
+            const container = node.parentElement
+            if (!container || out.includes(container)) continue
+            if (duoTranslatedElementMap.has(container) || inFlight.has(container)) out.push(container)
+        }
+        return out
+    }
+
+    /**
+     * Where `node`, inside `before`, sits in `after`: the same path of child
+     * positions, counting the page's own elements only — ours are in `before`
+     * and never in a fresh render.
+     */
+    function counterpartIn(before: Element, after: Element, node: Element): HTMLElement | null {
+        const path: number[] = []
+        for (let cur: Element = node; cur !== before;) {
+            const parent: Element | null = cur.parentElement
+            if (!parent) return null
+            let index = 0
+            for (const child of parent.children) {
+                if (child === cur) break
+                if (!isOwnUnitOutput(child)) index++
+            }
+            path.push(index)
+            cur = parent
+        }
+        let cur: Element = after
+        for (let i = path.length - 1; i >= 0; i--) {
+            let left = path[i]
+            let next: Element | null = null
+            for (const child of cur.children) {
+                if (isOwnUnitOutput(child)) continue
+                if (left-- === 0) {
+                    next = child
+                    break
+                }
+            }
+            if (!next) return null
+            cur = next
+        }
+        return cur.tagName === node.tagName ? cur as HTMLElement : null
+    }
+
+    /**
+     * Move one container's request in flight and translations over to its
+     * copy. The copy has to say the same — or, the streamed case (a table
+     * cell whose text is still arriving), the same and then some.
+     */
+    function carryOver(from: UnitContainer, to: HTMLElement) {
+        const said = pageWordsOf(from)
+        if (said === "" || !pageWordsOf(to).startsWith(said)) return
+        const needsTranslate = closestNeedsTranslate(from) === from
+        const mixed = isMixedParagraph(from)
+        const slot = inFlight.get(from)
+        inFlight.delete(from)
+        // SINGLE writes into the very text nodes it read, which went with the
+        // old element: there is nothing to hand over, and the copy is
+        // translated afresh as before.
+        if (slot?.flight.double) {
+            const { flight, head } = slot
+            markParagraph(to, needsTranslate, mixed)
+            // Pending in the predecessor's name, so neither the scan nor the
+            // IntersectionObserver sends a second request for the same words.
+            paragraphElementMap.set(to, ELEMENT_STATUS.PENDING)
+            ignoreMutationElements.add(to)
+            flight.guards.push(to)
+            if (flight.awaiting) awaitingProvider.add(to)
+            flight.successors.set(head, to)
+            inFlight.set(to, slot)
+            moveIndicators(from, to)
+        }
+        const records = duoTranslatedElementMap.get(from)
+        // The <duo-span> fallback rewrote the old element's text nodes; a copy
+        // would need its own wrapping. It is translated afresh instead.
+        if (!records || translatedElementMap.has(from) || records.some(r => r.texts.length > 0)) return
+        markParagraph(to, needsTranslate, mixed)
+        duoTranslatedElementMap.delete(from)
+        duoTranslatedElementMap.set(to, records)
+        if (!slot) paragraphElementMap.set(to, paragraphElementMap.get(from) ?? ELEMENT_STATUS.TRANSLATED)
+        paragraphElementMap.delete(from)
+        clearSentenceHighlight(from)
+        highlightDisposers.get(from)?.()
+        highlightDisposers.delete(from)
+        // Every record is "stripped" as far as the copy is concerned — its
+        // translation is still in the old element — and is matched to the
+        // copy's runs by their words, as for a run the page rebuilt in place.
+        reattachStrippedTranslations(to)
+        const carried = duoTranslatedElementMap.get(to)
+        if (!carried) {
+            // Nothing matched: a new paragraph to the scan, not a translated one.
+            if (!slot) paragraphElementMap.delete(to)
+            return
+        }
+        if (carried.some(r => r.sentences)) highlightDisposers.set(to, bindHighlightHandler(to))
+    }
+
+    /** Put the translating indicators of `from` at the same runs of `to`. */
+    function moveIndicators(from: UnitContainer, to: HTMLElement) {
+        const indicators = Array.from(from.childNodes).filter(isTranslateIndicator)
+        if (indicators.length === 0) return
+        const units = segmentParagraph(to).units
+        indicators.forEach((indicator, i) => {
+            const anchor = indicators.length === units.length ? lastTextBearingNode(units[i]) : null
+            if (anchor && anchor.parentNode === to) to.insertBefore(indicator, anchor.nextSibling)
+            else to.appendChild(indicator)
+        })
+    }
+
+    /** The page's own words under `root`, ours (translations, indicators) left out. */
+    function pageWordsOf(root: Node): string {
+        let text = ""
+        const walk = (node: Node) => {
+            if (node.nodeType === Node.TEXT_NODE) text += (node as Text).data
+            else if (node.nodeType === Node.ELEMENT_NODE && !isOwnUnitOutput(node)) node.childNodes.forEach(walk)
+        }
+        walk(root)
+        return comparableText(text)
+    }
+
+    /**
+     * Have a translated container's runs re-translated, as a replacement, once
+     * it goes quiet — the repair for text the page rewrote in place
+     * (refreshRewrittenParagraphs). For records that structurally describe
+     * their run exactly but were translated from fewer words.
+     */
+    function queueRewriteRepair(container: UnitContainer, texts: Text[]) {
+        let written = rewrittenText.get(container)
+        if (!written) rewrittenText.set(container, written = new Map())
+        for (const text of texts) written.set(text, text.data)
+        settle.note(container, performance.now())
+        pendingMarkRoots.add(container)
+        scheduleMutationProcess()
+    }
+
+    /**
+     * Put back translations the page removed from a paragraph — the same
+     * nodes, no request.
+     *
+     * Gemini does this at the end of every answer: its final render passes
+     * remove every child of a `<p>` it did not create, our divide and
+     * translation included, and leave its own nodes in place (measured
+     * 2026-11: the removal records carry our two nodes and nothing else, in
+     * the same task that inserts the follow-up suggestions, and once more a
+     * few hundred ms later). The records still described those runs exactly,
+     * so the rescan planned them `skip` and the translations never came back.
+     *
+     * A run the page changed in the same pass (Gemini appends a source chip
+     * to a finished paragraph that way) gets its old translation back too, and
+     * keeps its record: the rescan this mutation queued then plans it
+     * `replace`, and the old translation stays on screen until its successor
+     * is in — the same no-flash replacement as any run the page grew. Dropping
+     * it instead left the paragraph untranslated for as long as the settle
+     * gate made the successor wait (2.8 s measured).
+     */
+    function reattachStrippedTranslations(container: UnitContainer) {
+        const records = duoTranslatedElementMap.get(container)
+        if (!records || !container.isConnected || !isParagraph(container)) return
+        const stripped = records.filter(r => !r.translation.isConnected)
+        if (stripped.length === 0) return
+        // The painted pair may sit in a translation that just left the page.
+        clearSentenceHighlight(container)
+        const units = segmentParagraph(container).units
+        // Text nodes of a run that came back with more words than its record.
+        let grown: Text[] | undefined
+        for (const unit of units) {
+            // The first related record, which is the one planUnit would
+            // supersede — a second one would never be taken down.
+            let record: DuoUnitRecord | undefined
+            let match: RecordMatch = "unrelated"
+            for (const candidate of stripped) {
+                match = matchRecord(unit, candidate)
+                if (match !== "unrelated") {
+                    record = candidate
+                    break
+                }
+            }
+            if (!record) {
+                // No node in common, same words: the page rebuilt the run.
+                // Gemini's last render pass of an answer replaces the spans of
+                // every paragraph with new ones carrying the same text, and
+                // takes our nodes with them in the same task. Identity alone
+                // calls that a different run, the record goes, and the
+                // paragraph sits untranslated until a new request comes back
+                // (300-450 ms measured, every paragraph at once). The record
+                // is moved over to the new nodes instead.
+                const current = getTextNodesAndTextOfNodes(unit.nodes)
+                const words = comparableText(current.text)
+                record = words === "" ? undefined : stripped.find(r => r.source === words)
+                match = "same"
+                // ...or rebuilt it with more words: the copy of a table cell
+                // whose text is still streaming in. Unambiguous only with one
+                // run and one translation for it. The old translation goes
+                // back up and stays until a fresh one replaces it.
+                if (!record && words !== "" && units.length === 1 && stripped.length === 1
+                    && words.startsWith(stripped[0].source)) {
+                    record = stripped[0]
+                    match = "changed"
+                    grown = current.textNodes
+                }
+                if (!record) continue
+                record.covered = current.textNodes
+                record.range = unitRangeOf(unit)
+            }
+            const anchor = lastTextBearingNode(unit)
+            if (!anchor || anchor.parentNode !== container) continue
+            // Same order as the first insertion: run, divide, translation.
+            container.insertBefore(record.translation, anchor.nextSibling)
+            container.insertBefore(record.divide, anchor.nextSibling)
+            stripped.splice(stripped.indexOf(record), 1)
+            // Ranges inside a removed node collapse onto its old parent, so the
+            // translation side has to be rebuilt (and the original side too,
+            // for a rebuilt run). A changed run gets none: its sentences no
+            // longer pair with the old translation, and the replacement builds
+            // its own.
+            // (The <duo-span> fallback keeps its wrappers inside the
+            // translation and needs nothing.)
+            if (record.sentences) {
+                const original = getTextNodesAndTextOfNodes(unit.nodes)
+                const translated = getTextNodesAndText(record.translation)
+                const aligned = match === "same" ? alignUnitSentences(original, translated) : null
+                record.sentences = aligned ? sentenceRangesOf(original, translated, aligned) : null
+            }
+        }
+        // Whatever is left belongs to runs that are gone altogether.
+        dropStrippedRecords(container, records)
+        // The record now names the run's nodes exactly, so the rescan plans it
+        // `skip`: the new words are what the page wrote in place, as far as
+        // the pipeline is concerned.
+        if (grown && duoTranslatedElementMap.has(container)) queueRewriteRepair(container, grown)
+    }
+
+    /**
+     * Text as far as "is this the same sentence" goes: whitespace runs the
+     * page may have reshuffled between inline nodes do not count.
+     */
+    function comparableText(text: string): string {
+        return text.replace(/\s+/g, " ").trim()
+    }
+
+    /**
+     * Forget DOUBLE records whose translation is no longer on the page while
+     * their container is: as long as one stays, its run reads as translated and
+     * is never translated again.
+     */
+    function dropStrippedRecords(container: UnitContainer, records: DuoUnitRecord[]) {
+        const kept = records.filter(r => r.translation.isConnected)
+        if (kept.length === records.length) return
+        if (kept.length > 0) {
+            duoTranslatedElementMap.set(container, kept)
+            return
+        }
+        duoTranslatedElementMap.delete(container)
+        highlightDisposers.get(container)?.()
+        highlightDisposers.delete(container)
+    }
+
+    /**
+     * A childList record that only adds or removes our own unit output — the
+     * translating indicator, a divide, a translation. Never the page's doing,
+     * so never evidence that a paragraph is still being written.
+     */
+    function isOwnUnitOutputRecord(mutation: MutationRecord): boolean {
+        const { addedNodes, removedNodes } = mutation
+        if (addedNodes.length + removedNodes.length === 0) return false
+        for (let i = 0; i < addedNodes.length; i++) if (!isOwnUnitOutput(addedNodes[i])) return false
+        for (let i = 0; i < removedNodes.length; i++) if (!isOwnUnitOutput(removedNodes[i])) return false
+        return true
     }
 
     /**
@@ -2191,6 +2893,7 @@ export async function content() {
         removeCSS()
         domObserved = false
         observer.disconnect()
+        resetSettling()
         resetShadowRoots()
         resetShadowCss()
         removeFloatBall()
@@ -3143,6 +3846,7 @@ export async function content() {
             })
             clearParagraphMarks()
             resetNoTranslateMarks()
+            resetSettling()
         }
         // console.debug('restore original page', duoTranslatedElementMap)
     }
@@ -3487,9 +4191,12 @@ export async function content() {
                 // page detached while we were yielding. `parentNode`, not
                 // `parentElement`: the parent of a ShadowRoot container's child IS
                 // the root, and parentElement would reject every one of them.
+                const runChildren = seg.runChildren.length > 0 ? new Set(seg.runChildren) : null;
                 for (let j = seg.descendChildren.length - 1; j >= 0; j--) {
                     const child = seg.descendChildren[j];
                     descendedChildren.add(child);
+                    if (runChildren?.has(child)) inlineParentOf.set(child, el);
+                    else inlineParentOf.delete(child);
                     if (child.parentNode === el) {
                         stack.push({ node: child, notTranslate: nt, inInclude: inc, depth: depth + 1 });
                     }
@@ -3868,6 +4575,63 @@ export async function content() {
         }
     }
 
+    /** Where a unit's translation goes: right after its last text-bearing node. */
+    function lastTextBearingNode(unit: TranslationUnit): ChildNode | null {
+        for (let j = unit.nodes.length - 1; j >= 0; j--) {
+            if (isContainsValidTextElement(unit.nodes[j])) return unit.nodes[j]
+        }
+        return null
+    }
+
+    type UnitText = { text: string, textNodes: Text[] }
+
+    /**
+     * Pair a unit's sentences with its translation's for bilingual highlighting,
+     * or null when the unit fails the gates (switch off, an empty side, fewer
+     * sentences than the configured minimum, sides that cannot be aligned).
+     */
+    function alignUnitSentences(original: UnitText, translated: UnitText) {
+        if (!bilingualHighlightingSwitch) return null
+        if (original.text == "" || original.textNodes.length == 0) return null
+        if (translated.text == "" || translated.textNodes.length == 0) return null
+        const originalSentences = splitSentence(original.text)
+        const validOriginalSentencesLen = originalSentences.filter(s => s.trim() !== '').length
+        if (originalSentences.length === 0 || validOriginalSentencesLen < bilingualHighlightingMinSentences) return null
+        const translatedSentences = splitSentence(translated.text)
+        // The hover pairing pairs the two sides by index, so they must carry
+        // the same number of segments. Machine translators keep sentence
+        // structure and pass through unchanged; an AI provider freely merges or
+        // splits sentences, and one mismatched count used to drop the WHOLE
+        // unit's highlighting (the old gate was strict equality). Mismatched
+        // sides are re-segmented into proportional blocks instead — coarser
+        // pairing, but the highlight survives.
+        const aligned = alignSentenceBlocks(originalSentences, translatedSentences)
+        if (!aligned) return null
+        // Re-apply the minimum to the BLOCK count: when the model merged the
+        // whole paragraph into one sentence, the alignment collapses to a
+        // single block and the hover would light the entire original and its
+        // whole translation at once — the very bluntness the min-sentences
+        // setting exists to avoid.
+        if (aligned.original.length < bilingualHighlightingMinSentences) return null
+        return aligned
+    }
+
+    /** Highlight-API path: the index-aligned sentence ranges of both sides. */
+    function sentenceRangesOf(
+        original: UnitText,
+        translated: UnitText,
+        aligned: NonNullable<ReturnType<typeof alignUnitSentences>>,
+    ): DuoUnitRecord["sentences"] {
+        // Blank segments yield no range, so both arrays are indexed by
+        // non-blank sentence order — equal on both sides by construction
+        // (equal counts in, one non-blank block out), which is what makes
+        // pairing by index correct.
+        const originalRanges = buildSentenceRanges(original.textNodes, aligned.original)
+        const translationRanges = buildSentenceRanges(translated.textNodes, aligned.translated)
+        if (originalRanges.length === 0 || translationRanges.length === 0) return null
+        return { original: originalRanges, translation: translationRanges }
+    }
+
     /**
      * Translate the given logical-paragraph units. The only entry point that
      * actually talks to the provider and writes translations: the whole-container
@@ -3896,7 +4660,11 @@ export async function content() {
         flushShadowRootStyles()
         // A container whose guard is already set has a translation in flight —
         // drop its units so we never translate the same text twice.
-        const guardedUnits = allUnits.filter(u => !ignoreMutationElements.has(u.container))
+        // A detached one went with a page re-render that the IntersectionObserver
+        // or a queued batch has not caught up with: translating it is a request
+        // for nothing — and, when the page replaced it with a copy, a duplicate
+        // of the copy's (carryOverReplacedContainers).
+        const guardedUnits = allUnits.filter(u => u.container.isConnected && !ignoreMutationElements.has(u.container))
         // "Do not translate these languages", pass 1: local (franc), free.
         // Runs BEFORE the translating indicator is started, so a paragraph that
         // never leaves this frame never flashes a spinner either.
@@ -3931,15 +4699,27 @@ export async function content() {
         // visible clip-then-unclip.
         syncSiteRuleCss(true)
         let ignoreElements: Node[] = []
+        const batchContainers = new Set(units.map(u => u.container))
+        // What the containers of this batch see of it — see inFlight.
+        const flight: Flight = {
+            guards: ignoreElements,
+            awaiting: true,
+            successors: new Map(),
+            double: viewStrategyCopy == VIEW_STRATEGY.DOUBLE,
+        }
         let indicator: TranslateIndicatorSession | null = null
         // Set when the batch failed and the indicator now owns its markers, so
         // the `finally` below does not take them straight back down again.
         let indicatorFailed = false
         try {
             // Guard the containers, deduplicated — several units may share one.
-            for (const container of new Set(units.map(u => u.container))) {
+            for (const container of batchContainers) {
                 ignoreElements.push(container)
                 ignoreMutationElements.add(container)
+                // Until the provider answers, a record under it is the page's
+                // (our indicator aside) — held, not dropped. See awaitingProvider.
+                awaitingProvider.add(container as UnitContainer)
+                inFlight.set(container, { flight, head: container })
             }
             // Started INSIDE the guard on purpose: an inline marker is a real
             // insertion into a translation container, and an unguarded one would
@@ -3986,15 +4766,66 @@ export async function content() {
             // Which containers were paragraphs when the batch left — see the
             // filter right after the provider answers.
             const markedBefore = new Set(units.map(u => u.container).filter(c => isParagraph(c)))
-            const [translateResults, companionLangs] = await Promise.all([
-                getTranslateResult(service, units, targetLanguage, viewStrategyCopy, controller?.signal, sourceTextOf),
-                companionUnits.length > 0
-                    ? detectTextsLanguages(companionUnits.map(unitSourceText), controller?.signal)
-                    : Promise.resolve<string[]>([]),
-            ])
+            // DOUBLE: each run's words as they leave, for its record (see
+            // DuoUnitRecord.source). Read now, not at insertion: the page may
+            // change the run while the request is out, and the record has to
+            // describe what the translation is OF.
+            const sourceAtRequest = new Map<TranslationUnit, string>()
+            if (viewStrategyCopy == VIEW_STRATEGY.DOUBLE) {
+                for (const unit of units) sourceAtRequest.set(unit, comparableText(getTextNodesAndTextOfNodes(unit.nodes).text))
+            }
+            let translateResults: Awaited<ReturnType<typeof getTranslateResult>>
+            let companionLangs: string[]
+            try {
+                [translateResults, companionLangs] = await Promise.all([
+                    getTranslateResult(service, units, targetLanguage, viewStrategyCopy, controller?.signal, sourceTextOf),
+                    companionUnits.length > 0
+                        ? detectTextsLanguages(companionUnits.map(unitSourceText), controller?.signal)
+                        : Promise.resolve<string[]>([]),
+                ])
+            } finally {
+                // From here on every record under the guard is our own write-back.
+                flight.awaiting = false
+                for (const element of ignoreElements) awaitingProvider.delete(element as UnitContainer)
+            }
             if (!translateResults || translateResults.length === 0) {
                 return
             }
+            // The page may have replaced a container with a copy of itself
+            // while the request was out (carryOverReplacedContainers): the
+            // answer goes to the copy, where the indicator already moved —
+            // never into the detached original, and never as a second request
+            // for the same words. Followed again after the write-back
+            // preparation below, which awaits too.
+            const sentFrom = new Map(translateResults.map(r => [r, r.unit?.container]))
+            const grownCopies = new Map<UnitContainer, Text[]>()
+            const followCopies = (results: TranslateResult[]) => {
+                if (flight.successors.size === 0) return
+                for (const result of results) {
+                    const unit = result.unit
+                    const head = sentFrom.get(result)
+                    if (!unit || !head || unit.container.isConnected) continue
+                    const copy = flight.successors.get(head)
+                    const source = sourceAtRequest.get(unit)
+                    if (!copy?.isConnected || source === undefined) continue
+                    const copyUnits = segmentParagraph(copy).units
+                    const texts = copyUnits.map(u => getTextNodesAndTextOfNodes(u.nodes))
+                    let index = texts.findIndex(t => comparableText(t.text) === source)
+                    // A cell that went on streaming: the translation of what
+                    // it said goes up now, the rest follows as a replacement.
+                    const grew = index < 0 && copyUnits.length === 1 && comparableText(texts[0].text).startsWith(source)
+                    if (grew) index = 0
+                    if (index < 0) continue
+                    const next = copyUnits[index]
+                    if (grew) grownCopies.set(copy, texts[0].textNodes)
+                    sourceAtRequest.set(next, source)
+                    const replacement = replacements?.get(unit)
+                    if (replacement) replacements!.set(next, replacement)
+                    result.unit = next
+                    batchContainers.add(copy)
+                }
+            }
+            followCopies(translateResults)
             // A container can stop being a paragraph while its request is out:
             // the marking scan found a run of an ancestor swallowing it
             // (dropSwallowedMarks), or the page detached it. Writing the result
@@ -4073,6 +4904,7 @@ export async function content() {
             // the elements will be replaced(translated) in single view strategy
             // the copy of elements will be replaced(translated) in double view strategy
             await translate(translateService, translateResults)
+            followCopies(translateResults)
 
             // Containers that actually received a translation this round.
             const translatedContainers = new Set<UnitContainer>()
@@ -4132,14 +4964,7 @@ export async function content() {
                     for (const result of containerResults) {
                         const unit = result.unit!
                         const translatedElement = result.translatedCopyElement!
-                        // The unit's last text-bearing node is the insertion anchor.
-                        let lastChild: ChildNode | null = null
-                        for (let j = unit.nodes.length - 1; j >= 0; j--) {
-                            if (isContainsValidTextElement(unit.nodes[j])) {
-                                lastChild = unit.nodes[j]
-                                break
-                            }
-                        }
+                        const lastChild = lastTextBearingNode(unit)
                         // Unit nodes may have been detached while awaiting the
                         // provider — skip; that mutation requeues a scan.
                         if (!lastChild || lastChild.parentNode !== element) continue
@@ -4194,48 +5019,18 @@ export async function content() {
                             // run's own source nodes, which is what makes this
                             // record findable again on a later scan.
                             covered: originalTextResult.textNodes,
+                            source: sourceAtRequest.get(unit) ?? comparableText(originalTextResult.text),
                         }
                         records.push(record)
 
                         // Bilingual sentence highlighting, gated per unit — a
                         // unit failing the gates only loses its own sentences.
-                        if (!bilingualHighlightingSwitch) continue
-                        if (originalTextResult.text == "" || originalTextResult.textNodes.length == 0) continue
                         const translatedTextResult = getTextNodesAndText(translatedElement)
-                        if (translatedTextResult.text == "" || translatedTextResult.textNodes.length == 0) continue
-                        const originalSentences = splitSentence(originalTextResult.text)
-                        let validOriginalSentencesLen = originalSentences.filter(s => s.trim() !== '').length;
-                        if (originalSentences.length === 0 || validOriginalSentencesLen < bilingualHighlightingMinSentences) continue
-                        const translatedSentences = splitSentence(translatedTextResult.text)
-                        // The hover pairing pairs the two sides by index, so
-                        // they must carry the same number of segments.
-                        // Machine translators keep sentence structure and pass
-                        // through unchanged; an AI provider freely merges or
-                        // splits sentences, and one mismatched count used to
-                        // drop the WHOLE unit's highlighting (the old gate was
-                        // strict equality). Mismatched sides are re-segmented
-                        // into proportional blocks instead — coarser pairing,
-                        // but the highlight survives.
-                        const aligned = alignSentenceBlocks(originalSentences, translatedSentences)
+                        const aligned = alignUnitSentences(originalTextResult, translatedTextResult)
                         if (!aligned) continue
-                        // Re-apply the minimum to the BLOCK count: when the
-                        // model merged the whole paragraph into one sentence,
-                        // the alignment collapses to a single block and the
-                        // hover would light the entire original and its whole
-                        // translation at once — the very bluntness the
-                        // min-sentences setting exists to avoid.
-                        if (aligned.original.length < bilingualHighlightingMinSentences) continue
                         if (highlightApiSupported) {
-                            // Blank segments yield no range, so both arrays are
-                            // indexed by non-blank sentence order — equal on
-                            // both sides by construction (equal counts in, one
-                            // non-blank block out), which is what makes
-                            // pairing by index correct.
-                            const originalRanges = buildSentenceRanges(originalTextResult.textNodes, aligned.original)
-                            const translationRanges = buildSentenceRanges(translatedTextResult.textNodes, aligned.translated)
-                            if (originalRanges.length === 0 || translationRanges.length === 0) continue
-                            record.sentences = { original: originalRanges, translation: translationRanges }
-                            highlightedAny = true
+                            record.sentences = sentenceRangesOf(originalTextResult, translatedTextResult, aligned)
+                            if (record.sentences) highlightedAny = true
                         } else {
                             // Fallback: wrapping empties the original text nodes,
                             // so back them up first — this is what restore replays.
@@ -4265,6 +5060,10 @@ export async function content() {
                         highlightDisposers.set(element, bindHighlightHandler(element))
                     }
                 }
+            }
+
+            for (const [copy, texts] of grownCopies) {
+                if (duoTranslatedElementMap.has(copy)) queueRewriteRepair(copy, texts)
             }
 
             translatedContainers.forEach((element) => {
@@ -4309,10 +5108,45 @@ export async function content() {
             // retry pair. Everything else — success, abort, an empty result, the
             // model-download bail — takes them down.
             if (!indicatorFailed) indicator?.done()
+            // Also on the paths that return before the provider is asked.
+            for (const element of ignoreElements) awaitingProvider.delete(element as UnitContainer)
+            // A container this batch wrote nothing for — its result dropped as
+            // an echo of the source, as already in the target language, as no
+            // longer a paragraph, or nothing came back — is not pending
+            // anything any more. Left PENDING it also stayed observed, so the
+            // next rescan's hand-off (ORIGINAL + observe) was a no-op on an
+            // element the IntersectionObserver had already reported: it never
+            // reported it again while it stayed in view, and the paragraph was
+            // never translated, however much it grew. Gemini hits this with a
+            // streamed paragraph whose first state is only "HTTP/1.1". A failed
+            // batch keeps its state: the indicator's retry owns it.
+            if (!indicatorFailed) {
+                // A copy that took over a container of this batch but got no
+                // answer in its own right (its words moved on, or the batch
+                // came back empty) was pending only in its predecessor's name.
+                // It still needs translating, and nothing else will hand it
+                // over: the scan already did, while it was pending. First, as
+                // the loop below would otherwise settle it for good.
+                for (const copy of flight.successors.values()) {
+                    if (paragraphElementMap.get(copy) !== ELEMENT_STATUS.PENDING) continue
+                    paragraphElementMap.set(copy, ELEMENT_STATUS.ORIGINAL)
+                    unobserveContainer(intersectionObserver, copy)
+                    if (translateStatus && copy.isConnected) observeContainer(intersectionObserver, copy)
+                }
+                for (const container of batchContainers) {
+                    if (paragraphElementMap.get(container) !== ELEMENT_STATUS.PENDING) continue
+                    paragraphElementMap.set(container, ELEMENT_STATUS.ORIGINAL)
+                    unobserveContainer(intersectionObserver, container)
+                }
+            }
+            for (const container of batchContainers) inFlight.delete(container)
+            for (const copy of flight.successors.values()) inFlight.delete(copy)
             Promise.resolve().then(() => {
                 for (let element of ignoreElements) {
                     ignoreMutationElements.delete(element)
                 }
+                // What the page did while the request was out.
+                releaseHeldRoots()
             })
         }
     }

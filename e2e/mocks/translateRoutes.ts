@@ -26,6 +26,13 @@ export interface TranslateRecorder {
      * wait for one to be in flight and change the page underneath it.
      */
     hold(): () => void;
+    /**
+     * Answer Google requests whose source matches with the source itself —
+     * what a provider does with a version number or a product name. The
+     * content script then drops the result as an echo, the shape of a batch
+     * that writes nothing. Pass `null` to stop.
+     */
+    echo(match: ((text: string) => boolean) | null): void;
 }
 
 /**
@@ -38,6 +45,7 @@ export interface TranslateRecorder {
  */
 export async function mockTranslateProviders(context: BrowserContext): Promise<TranslateRecorder> {
     let gate: Promise<void> | null = null;
+    let echoes: ((text: string) => boolean) | null = null;
     const recorder: TranslateRecorder = {
         texts: [],
         requests: 0,
@@ -53,6 +61,9 @@ export async function mockTranslateProviders(context: BrowserContext): Promise<T
                 release();
             };
         },
+        echo(match) {
+            echoes = match;
+        },
     };
     const record = (texts: string[]) => {
         recorder.requests++;
@@ -67,7 +78,9 @@ export async function mockTranslateProviders(context: BrowserContext): Promise<T
         const body = route.request().postDataJSON() as [[string[], string, string], string];
         const texts = body?.[0]?.[0] ?? [];
         record(texts);
-        const translated = texts.map((t) => t.replace(/(<a i=\d+>)([^<>]+(<\/a>))/g, (_, sep, text) => `${sep}${ZH}${text}`));
+        const translated = texts.map((t) => echoes?.(t)
+            ? t
+            : t.replace(/(<a i=\d+>)([^<>]+(<\/a>))/g, (_, sep, text) => `${sep}${ZH}${text}`));
         const langs = texts.map(() => 'en');
         if (gate) await gate;
         await route.fulfill({

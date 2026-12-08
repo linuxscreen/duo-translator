@@ -320,6 +320,33 @@ describe("segmentParagraph — run qualification (text anywhere inside the run)"
         expect(segmentParagraph(p).units[0].nodes).toEqual(Array.from(p.childNodes));
     });
 
+    it("a hidden element counts once the page shows it — `none` is never cached", () => {
+        // Gemini's streamed paragraph: the bold lead word visible, the rest of
+        // the sentence already there in hidden spans that fade in IN PLACE.
+        const p = el(
+            '<p><b>Hash tables</b><span style="display:none"> map keys to values</span>' +
+            '<span style="display:none"> through a hash function.</span></p>'
+        );
+        expect(segmentParagraph(p).units).toHaveLength(0);
+        for (const span of p.querySelectorAll("span")) (span as HTMLElement).style.display = "";
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].nodes).toEqual(Array.from(p.childNodes));
+    });
+
+    it("reports the children split off an inline run apart from the block children", () => {
+        const div = el(
+            '<div><b>Lead</b><span style="display:none">hidden</span>' +
+            '<p>A block of its own.</p><span>Lone wrapper</span></div>'
+        );
+        const scan = segmentParagraph(div);
+        const [b, hidden, block, lone] = Array.from(div.children) as HTMLElement[];
+        expect(scan.descendChildren).toEqual([b, hidden, block, lone]);
+        // Criterion 4 (the first run) and criterion 2 (the lone wrapper) are
+        // provisional; the block boundary is not.
+        expect(scan.runChildren).toEqual([b, hidden, lone]);
+    });
+
     it("an inline-block <li> row is a row of items; an inline <li> row is text", () => {
         // Breadcrumbs / footer link rows: inline-block items with no chrome.
         const crumbs = el(

@@ -109,6 +109,14 @@ export interface SegmentScan {
     units: TranslationUnit[];
     /** Block-ish children the marking scan should keep descending into. */
     descendChildren: HTMLElement[];
+    /**
+     * The subset of `descendChildren` that came out of an inline run which did
+     * not qualify (criteria 2 and 4), as opposed to block boundaries. Their
+     * separateness is provisional: it holds only until the run qualifies —
+     * more of the sentence arrives, or hidden siblings are shown — at which
+     * point the parent's unit swallows them.
+     */
+    runChildren: HTMLElement[];
 }
 
 // Computed `display` values that make an element a segment boundary.
@@ -134,6 +142,15 @@ const displayCache = new WeakMap<Element, string>();
  * for an element the page is about to insert. Same staleness trade-off as the
  * derived caches otherwise: `display` rarely changes at runtime, and a stale
  * hit only degrades to static-tag precision.
+ *
+ * Except `none`, which is never cached: showing and hiding is the one display
+ * change pages make all the time, and a cached `none` keeps an element hidden
+ * in our eyes for good. Gemini streams an answer by putting every chunk into
+ * its `<p>` as a `display:none` span and then fading them in place — measured
+ * 2026-11, 34 of 42 final spans were the very nodes that were hidden when the
+ * paragraph was first scanned. With `none` cached, criterion 3 kept skipping
+ * them, the `<p>` never merged, and each chunk was translated on its own as it
+ * faded in.
  */
 function computedDisplay(el: HTMLElement): string | undefined {
     if (!el.isConnected) return undefined;
@@ -145,7 +162,7 @@ function computedDisplay(el: HTMLElement): string | undefined {
     } catch {
         return undefined;
     }
-    if (display !== undefined) displayCache.set(el, display);
+    if (display !== undefined && display !== "none") displayCache.set(el, display);
     return display;
 }
 
@@ -238,7 +255,9 @@ export function isBlockBoundary(el: HTMLElement): boolean {
     if (result === undefined) {
         result = blockTagSet.has(el.tagName.toLowerCase());
     }
-    boundaryCache.set(el, result);
+    // Not for a hidden element, for the reason `computedDisplay` gives: the
+    // derived answer would be just as stale once the page shows it.
+    if (display !== "none") boundaryCache.set(el, result);
     return result;
 }
 
@@ -651,6 +670,7 @@ function classify(node: ChildNode): NodeKind {
 export function segmentParagraph(container: UnitContainer): SegmentScan {
     const units: TranslationUnit[] = [];
     const descendChildren: HTMLElement[] = [];
+    const runChildren: HTMLElement[] = [];
 
     let curNodes: ChildNode[] = [];
     let curHasText = false;
@@ -716,6 +736,7 @@ export function segmentParagraph(container: UnitContainer): SegmentScan {
             });
         } else {
             descendChildren.push(...elementNodes);
+            runChildren.push(...elementNodes);
         }
         curNodes = [];
         curHasText = false;
@@ -786,6 +807,6 @@ export function segmentParagraph(container: UnitContainer): SegmentScan {
         units[0].wholeElement = true;
     }
 
-    return { units, descendChildren };
+    return { units, descendChildren, runChildren };
 }
 

@@ -96,7 +96,7 @@ function holdsForeignText(unit: TranslationUnit, known: Set<Text>): boolean {
     return false;
 }
 
-type RecordMatch = "unrelated" | "same" | "changed";
+export type RecordMatch = "unrelated" | "same" | "changed";
 
 /**
  * How `record` relates to `unit`: not about it at all, about it and still
@@ -111,7 +111,7 @@ type RecordMatch = "unrelated" | "same" | "changed";
  * it too — and a framework re-render dropping one of those would otherwise read
  * as a changed run and cost a request for a cosmetic edit.
  */
-function matchRecord(unit: TranslationUnit, record: CoverageRecord): RecordMatch {
+export function matchRecord(unit: TranslationUnit, record: CoverageRecord): RecordMatch {
     const nodes = coveredNodesOf(record);
     if (nodes.length === 0) return "unrelated";
     const held = nodes.filter((node) => unitHoldsNode(unit, node));
