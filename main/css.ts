@@ -172,12 +172,25 @@ export function getHighlightCSSRuleString(style: string, color?: string): string
 }
 
 /**
+ * A DOUBLE translation is a copy of the source's nodes, classes included, so the
+ * page's CSS reaches it — including entrance animations meant for the source.
+ * A CSS animation restarts whenever its element is re-inserted, and streaming
+ * pages detach our translation on every render pass (Gemini merges each pass
+ * into a <p> child by child and drops children past the end; we put the
+ * translation back in the same task). Gemini fades in `.animating` text spans,
+ * so every pass replayed the fade from transparent on the translation: a
+ * constant flicker while the answer streams. The copy is static text; nothing
+ * the page animates on the source should play on it.
+ */
+const FROZEN_TRANSLATION_RULE = `.duo-translation, .duo-translation * { animation: none !important; }`;
+
+/**
  * Build the full stylesheet text for translation styling + bilingual
  * highlighting. Always returns a complete CSS string so the caller can swap the
  * stylesheet atomically via replaceSync.
  */
 export function buildTranslationCss(opts: TranslationCssOptions): string {
-    const blocks: string[] = [];
+    const blocks: string[] = [FROZEN_TRANSLATION_RULE];
 
     // Translation style — applied to the appended translation copy.
     const translationDecls: string[] = [];

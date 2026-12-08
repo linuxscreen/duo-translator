@@ -182,7 +182,7 @@ describe("buildTranslationCss", () => {
         expect(css).not.toContain("duo-highlight-original, .duo-highlight-translation { background-color: #ff0; color: #111; border:");
     });
 
-    it("returns empty string when there is nothing to style", () => {
+    it("emits only the animation freeze when there is nothing to style", () => {
         const css = buildTranslationCss({
             ...base,
             bgColor: "",
@@ -190,7 +190,18 @@ describe("buildTranslationCss", () => {
             borderStyle: "bogus",
             highlightSwitch: false,
         });
-        expect(css).toBe("");
+        expect(css).toBe(".duo-translation, .duo-translation * { animation: none !important; }");
+    });
+
+    it("always stops page animations on the translation copy", () => {
+        // The copy carries the source's classes, so the page's entrance
+        // animations reach it — and restart every time a streaming page detaches
+        // it and we put it back (Gemini's fade-in, once per render pass).
+        for (const borderStyle of ["noneStyleSelect", "solidBorder", "blurText", "quoteBar"]) {
+            expect(buildTranslationCss({ ...base, borderStyle, highlightSwitch: true })).toContain(
+                ".duo-translation, .duo-translation * { animation: none !important; }",
+            );
+        }
     });
 
     it("drops the background for the enhance styles", () => {
