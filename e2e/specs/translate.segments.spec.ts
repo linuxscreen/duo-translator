@@ -149,6 +149,17 @@ test.describe('@segments logical paragraphs (mocked providers)', () => {
         await expect(page.locator('#glossary response-element .duo-translation')).toHaveCount(0);
     });
 
+    test('a lone <ruby> is translated beside the annotation, never inside it', async ({ page }) => {
+        await page.goto('/segments.html');
+
+        const translation = page.locator('#loneruby > .duo-translation');
+        await expect(translation).toHaveCount(1);
+        await expect(translation).toContainText(ZH);
+        await expect(translation).toContainText('スポーツ');
+        // The original's own <ruby>, not the copy inside the translation.
+        await expect(page.locator('#loneruby > ruby .duo-translation')).toHaveCount(0);
+    });
+
     test('restore removes all unit translations and keeps the original intact; re-translate restores them', async ({ page, serviceWorker }) => {
         await page.goto('/segments.html');
         await expect(page.locator('#mixed > .duo-translation')).toHaveCount(2);

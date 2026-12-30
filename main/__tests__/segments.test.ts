@@ -1051,4 +1051,27 @@ describe("segmentParagraph — <ruby> annotations stay inline and are never unwr
         const empty = el('<p><ruby style="display:ruby"><rp style="display:none">(</rp><rp style="display:none">)</rp></ruby></p>');
         expect(segmentParagraph(empty).units).toHaveLength(0);
     });
+
+    it("recognizes a lone ruby container by its tag or by its display alone", () => {
+        // A restyled <ruby> no longer computes to display:ruby, and a page can
+        // build ruby out of plain spans: either signal has to be enough.
+        const byTag = el('<p><ruby style="display:inline-block">漢字<rt>かんじ</rt></ruby></p>');
+        expect(segmentParagraph(byTag).units).toHaveLength(1);
+        expect(segmentParagraph(byTag).descendChildren).toEqual([]);
+
+        const byDisplay = el(
+            '<p><span style="display:ruby">漢字<span style="display:ruby-text">かんじ</span></span></p>'
+        );
+        expect(segmentParagraph(byDisplay).units).toHaveLength(1);
+        expect(segmentParagraph(byDisplay).descendChildren).toEqual([]);
+    });
+
+    it("does not count an empty <ruby> as content when its <rt> is a block", () => {
+        // An annotation slot not filled in yet: the lone <span> next to it is
+        // still the only content, so it is unwrapped rather than merged.
+        const p = el('<p><span>text</span><ruby style="display:ruby"><rt style="display:block"></rt></ruby></p>');
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(0);
+        expect(scan.descendChildren).toContain(p.querySelector("span"));
+    });
 });
