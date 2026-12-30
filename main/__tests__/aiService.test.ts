@@ -171,6 +171,41 @@ describe("Qwen-MT compatibility", () => {
 
 });
 
+describe("models that reject temperature", () => {
+    const rejection = (text: string) => new Response(JSON.stringify({ error: { message: text } }), { status: 400 });
+    const bodies = () => fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+
+    it.each([
+        ["openai", "gpt-reasoning", "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported."],
+        ["claude", "claude-reasoning", "`temperature` is deprecated for this model."],
+    ])("retries a %s model once without it, then stops sending it", async (type, model, error) => {
+        const other = normalizeProvider({ ...provider, type, model });
+        const claudeResponse = () => Response.json({ content: [{ type: "text", text: "你好" }] });
+        const ok = () => type === "claude" ? claudeResponse() : completeResponse("你好");
+
+        fetchMock.mockResolvedValueOnce(rejection(error)).mockResolvedValueOnce(ok());
+        expect(await chatCompleteNonStream(other, messages, { ...options, temperature: 0 })).toBe("你好");
+        expect(bodies().map((body) => body.temperature)).toEqual([0, undefined]);
+
+        fetchMock.mockClear();
+        fetchMock.mockResolvedValueOnce(ok());
+        expect(await chatCompleteNonStream(other, messages, { ...options, temperature: 0 })).toBe("你好");
+        expect(bodies().map((body) => body.temperature)).toEqual([undefined]);
+    });
+
+    it("keeps sending it to models that accept it, and does not retry other errors", async () => {
+        const other = normalizeProvider({ ...provider, type: "openai", model: "gpt-4o" });
+        fetchMock.mockResolvedValueOnce(completeResponse("你好"));
+        expect(await chatCompleteNonStream(other, messages, { ...options, temperature: 0 })).toBe("你好");
+        expect(bodies()[0].temperature).toBe(0);
+
+        fetchMock.mockClear();
+        fetchMock.mockResolvedValueOnce(rejection("Unsupported parameter: 'max_tokens'"));
+        await expect(chatCompleteNonStream(other, messages, { ...options, temperature: 0 })).rejects.toThrow("HTTP 400");
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe("OpenCode Go", () => {
     const opencode = new AiProvider("oc", "opencode", "OpenCode Go", "https://opencode.ai/inference/go/openai/v1/chat/completions", "oc-key", "kimi-k3");
 

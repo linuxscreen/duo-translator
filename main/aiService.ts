@@ -326,26 +326,57 @@ export async function* claudeChatStream(
 // ---------------------------------------------------------------------------
 
 /**
+ * Endpoint + model pairs that answered HTTP 400 to a request carrying
+ * `temperature`, remembered for the background lifetime. Newer reasoning
+ * models accept only their default (OpenAI: "'temperature' does not support 0
+ * with this model"; Claude: "`temperature` is deprecated for this model"), and
+ * the set of such models keeps growing, so it is learned from the response
+ * instead of matched by model name.
+ */
+const temperatureRejected = new Set<string>();
+
+function isTemperatureRejection(e: unknown): boolean {
+    const message = e instanceof Error ? e.message : String(e);
+    return /HTTP 400\b/.test(message) && /temperature/i.test(message);
+}
+
+/**
  * Dispatch a non-streaming chat completion to the right protocol adapter based
  * on the configured provider and model. Returns the full response text while
  * sharing the global concurrency limit with page translation.
+ *
+ * A model that rejects `temperature` is retried once without it; later
+ * requests to the same model skip the parameter from the start.
  */
 export async function chatCompleteNonStream(
     provider: AiProvider,
     messages: ChatMessage[],
     opts: ChatOptions = {},
 ): Promise<string> {
-    return withNonStreamSlot(async () => {
+    const send = async (sendOpts: ChatOptions) => {
         switch (getAiProtocol(provider)) {
             case "qwen-mt":
-                return await qwenMtChatComplete(provider, messages, opts);
+                return await qwenMtChatComplete(provider, messages, sendOpts);
             case "gemini":
-                return await geminiChatComplete(provider, messages, opts);
+                return await geminiChatComplete(provider, messages, sendOpts);
             case "claude":
-                return await claudeChatComplete(provider, messages, opts);
+                return await claudeChatComplete(provider, messages, sendOpts);
             // OpenAI-compatible: openai, deepseek, ollama, openrouter, opencode, custom
             default:
-                return await openAiChatComplete(provider, messages, opts);
+                return await openAiChatComplete(provider, messages, sendOpts);
+        }
+    };
+    return withNonStreamSlot(async () => {
+        if (opts.temperature === undefined) return await send(opts);
+        const key = `${provider.url}\n${provider.model}`;
+        const withoutTemperature = { ...opts, temperature: undefined };
+        if (temperatureRejected.has(key)) return await send(withoutTemperature);
+        try {
+            return await send(opts);
+        } catch (e) {
+            if (!isTemperatureRejection(e)) throw e;
+            temperatureRejected.add(key);
+            return await send(withoutTemperature);
         }
     });
 }
