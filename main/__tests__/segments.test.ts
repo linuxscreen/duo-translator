@@ -802,3 +802,84 @@ describe("a <script> a widget renders into is descended into", () => {
         expect(isSegmentBoundary(wrapper)).toBe(false);
     });
 });
+
+describe("segmentParagraph — <ruby> annotations stay inline and are never unwrapped", () => {
+    it("merges inline runs containing <ruby> with browser UA ruby display values and <rp>", () => {
+        // Real browsers give <ruby> display:ruby, <rt> display:ruby-text,
+        // <rb> display:ruby-base and <rp> display:none.
+        const p = el(
+            '<p><span>これは</span>' +
+            '<ruby style="display:ruby"><rb style="display:ruby-base">日本語</rb>' +
+            '<rp style="display:none">(</rp><rt style="display:ruby-text">にほんご</rt><rp style="display:none">)</rp></ruby>' +
+            '<span>です。</span></p>'
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+        expect(scan.descendChildren).toEqual([]);
+    });
+
+    it("merges adjacent <ruby> elements without direct text nodes into one unit", () => {
+        const p = el(
+            '<p><ruby style="display:ruby">日本<rt style="display:ruby-text">にほん</rt></ruby>' +
+            '<ruby style="display:ruby">語<rt style="display:ruby-text">ご</rt></ruby></p>'
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+        expect(scan.descendChildren).toEqual([]);
+    });
+
+    it("does not unwrap a lone <ruby> child into its own container", () => {
+        const p = el(
+            '<p><ruby style="display:ruby"><rb style="display:ruby-base">漢字</rb>' +
+            '<rt style="display:ruby-text">かんじ</rt></ruby></p>'
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+        expect(scan.descendChildren).toEqual([]);
+    });
+
+    it("unwraps an outer <span> but stops before <ruby>", () => {
+        const p = el(
+            '<p><span><ruby style="display:ruby">漢字<rt style="display:ruby-text">かんじ</rt></ruby></span></p>'
+        );
+        const outerScan = segmentParagraph(p);
+        expect(outerScan.units).toHaveLength(0);
+        expect(outerScan.descendChildren).toEqual([p.querySelector("span")]);
+
+        const innerScan = segmentParagraph(p.querySelector("span")!);
+        expect(innerScan.units).toHaveLength(1);
+        expect(innerScan.descendChildren).toEqual([]);
+    });
+
+    it("keeps a styled inline-block/inline-flex <ruby> with box chrome inside the sentence", () => {
+        const p = el(
+            '<p>これは<ruby style="display:inline-block;padding:2px;background-color:#eee">日本語' +
+            '<rt style="display:block">にほんご</rt></ruby>の文章です。</p>'
+        );
+        expect(isSegmentBoundary(p.querySelector("ruby")!)).toBe(false);
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+        expect(scan.descendChildren).toEqual([]);
+    });
+
+    it("merges inline runs containing a restyled inline-flex <ruby> with block <rt>", () => {
+        const p = el(
+            '<p><span>これは</span>' +
+            '<ruby style="display:inline-flex">日本語<rt style="display:block">にほんご</rt></ruby>' +
+            '<span>です。</span></p>'
+        );
+        const scan = segmentParagraph(p);
+        expect(scan.units).toHaveLength(1);
+        expect(scan.units[0].wholeElement).toBe(true);
+        expect(scan.descendChildren).toEqual([]);
+    });
+
+    it("does not turn an empty or <rp>-only <ruby> into a unit", () => {
+        const empty = el('<p><ruby style="display:ruby"><rp style="display:none">(</rp><rp style="display:none">)</rp></ruby></p>');
+        expect(segmentParagraph(empty).units).toHaveLength(0);
+    });
+});

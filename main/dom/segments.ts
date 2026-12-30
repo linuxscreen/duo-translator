@@ -339,7 +339,35 @@ function hasBoxChrome(el: HTMLElement): boolean {
  * component that fills its label after first paint would be frozen as "not
  * atomic" forever. This is the same trap that keeps `isMergeableInline` uncached.
  */
+// Ruby annotation elements (<ruby>, <rb>, <rt>, <rtc>, <rp>). In browsers their
+// UA `display` values are `ruby`, `ruby-base`, `ruby-text`, `ruby-text-container`
+// and `none` (not `inline`), and sites also restyle them with `inline-block` /
+// `inline-flex` / `inline-table` or block-level `<rt>`. Semantically they are
+// always inline phrasing annotations — never a chip boundary, never unwrapped
+// as a standalone translation container, and always mergeable with surrounding
+// inline runs.
+const RUBY_INNER_TAGS = new Set(["RB", "RT", "RTC"]);
+const RUBY_TAGS = new Set(["RUBY", "RB", "RT", "RTC", "RP"]);
+const INLINE_DISPLAYS = new Set([
+    "inline",
+    "ruby",
+    "ruby-base",
+    "ruby-text",
+    "ruby-base-container",
+    "ruby-text-container",
+]);
+
+function isRubyInlineElement(el: HTMLElement): boolean {
+    if (el.tagName === "RUBY") return !isBlockBoundary(el);
+    return RUBY_INNER_TAGS.has(el.tagName);
+}
+
+function isRubyContainer(el: HTMLElement): boolean {
+    return el.tagName === "RUBY" || computedDisplay(el) === "ruby";
+}
+
 export function isAtomicTextUnit(el: HTMLElement): boolean {
+    if (RUBY_TAGS.has(el.tagName)) return false;
     const isButton = ATOMIC_TAGS.has(el.tagName);
     if (!isButton && !isAtomicInlineBox(el)) return false;
     if (isExcludedNodeType(el) || isEditable(el)) return false;
@@ -457,7 +485,7 @@ function isInlineBox(el: HTMLElement): boolean {
     const result =
         display === undefined
             ? !blockTagSet.has(el.tagName.toLowerCase())
-            : display === "inline";
+            : INLINE_DISPLAYS.has(display);
     inlineBoxCache.set(el, result);
     return result;
 }
@@ -497,7 +525,7 @@ export function isMergeableInline(el: HTMLElement): boolean {
     // decides how much is paid before the answer. `classify` has just resolved
     // this element's `display` (see computedDisplay), so this is a WeakMap hit,
     // and on a real page most element children are blocks and stop right here.
-    if (!isInlineBox(el)) return false;
+    if (!isInlineBox(el) && !isRubyInlineElement(el)) return false;
     // Its text is in another tree: `getTextNodesAndText` would never see it, so
     // merging would build a unit whose serialization silently omits it.
     // An EMPTY host (`<x-icon></x-icon>`) is unaffected — it already fails the
@@ -512,6 +540,10 @@ export function isMergeableInline(el: HTMLElement): boolean {
         }
         // Comments and other non-element nodes render nothing — skip them.
         if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        // <rp> carries fallback parentheses (`(` / `)`) hidden with
+        // `display:none` in ruby-capable browsers — neutral to merging, like a
+        // comment.
+        if ((child as HTMLElement).tagName === "RP") continue;
         if (isMergeableInline(child as HTMLElement)) {
             hasText = true; // a mergeable child always carries text of its own
             continue;
@@ -542,10 +574,11 @@ function isEmptyShell(el: HTMLElement): boolean {
     const stack: HTMLElement[] = [el];
     while (stack.length > 0) {
         const cur = stack.pop()!;
+        if (cur.tagName === "RP") continue;
         if (cur.tagName === "BR") return false;
         if (isExcludedNodeType(cur) || isEditable(cur)) return false;
         if (pageShadowRootOf(cur)) return false;
-        if (isBlockBoundary(cur)) return false;
+        if (!RUBY_INNER_TAGS.has(cur.tagName) && isBlockBoundary(cur)) return false;
         for (const child of cur.childNodes) {
             if (child.nodeType === Node.TEXT_NODE) {
                 if (contentValid(child)) return false;
@@ -557,15 +590,26 @@ function isEmptyShell(el: HTMLElement): boolean {
     return true;
 }
 
-/** Criterion 3 of `flushRun`: >= 2 mergeable elements, the rest empty shells. */
+/**
+ * Criterion 3 of `flushRun`: >= 2 mergeable elements (the rest empty shells),
+ * or a lone mergeable `<ruby>` container. A lone `<ruby>` must NOT be
+ * unwrapped by criterion 2: descending into `<ruby>` would insert the
+ * translation inside the ruby box itself (breaking ruby layout or splitting
+ * `<rb>` and `<rt>` into separate units).
+ */
 function isMergeableRun(elements: HTMLElement[]): boolean {
-    if (elements.length < 2) return false;
+    if (elements.length === 0) return false;
     let mergeable = 0;
+    let hasRuby = false;
     for (const el of elements) {
-        if (isMergeableInline(el)) mergeable++;
-        else if (!isEmptyShell(el)) return false;
+        if (isMergeableInline(el)) {
+            mergeable++;
+            if (isRubyContainer(el)) hasRuby = true;
+        } else if (!isEmptyShell(el)) {
+            return false;
+        }
     }
-    return mergeable > 1;
+    return mergeable > 1 || (mergeable === 1 && hasRuby);
 }
 
 type NodeKind = "text" | "passive" | "duo-marker" | "duo-indicator" | "br" | "block" | "inline";
