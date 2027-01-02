@@ -5,6 +5,7 @@
   "version": "2.2.7",
   "type": "module",
   "scripts": {
+    "audit:mcp": "npx --yes agent-config-guard@0.1.2 scan .mcp.json --fail-on warning",
     "dev": "wxt",
     "dev:firefox": "wxt -b firefox --mv3",
     "dev:safari": "wxt -b safari --mv3",
