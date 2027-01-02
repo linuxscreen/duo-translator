@@ -70,6 +70,14 @@ export function getTextNodesAndText(element: Node): { textNodes: Text[]; text: s
     return { textNodes, text };
 }
 
+/**
+ * Text as far as "is this the same sentence" goes: whitespace runs the page may
+ * have reshuffled between inline nodes do not count.
+ */
+export function comparableText(text: string): string {
+    return text.replace(/\s+/g, " ").trim();
+}
+
 /** Like getTextNodesAndText, but over an ordered list of sibling nodes (a translation unit). */
 export function getTextNodesAndTextOfNodes(nodes: ChildNode[]): { textNodes: Text[]; text: string } {
     let text = "";

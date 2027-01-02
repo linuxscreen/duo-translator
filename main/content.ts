@@ -1,6 +1,6 @@
 import { alignSentenceBlocks, splitSentence, wrapTextNode2Span } from "@/main/dom/sentence";
 import { TAB_ACTION, TRANSLATE_STATUS_KEY, CONFIG_KEY, DB_ACTION, TRANSLATE_SERVICE, DOMAIN_STRATEGY, TRANSLATE_ACTION, ACTION, STORAGE_ACTION, VIEW_STRATEGY, DEFAULT_STRATEGY, ELEMENT_STATUS, APP_NAME, APP_NAME_WITH_SUFFIX, DEFAULT_VALUE, STATUS_SUCCESS, CONFIG_VALUE_TO_KEY, LANGUAGES_MAP, IS_FIREFOX, browserTargetLanguage, FLOAT_BALL_STYLE, EXTENSION_INVALID_CONTEXT_MSG, STYLE_BLUR, TRANSLATING_ANIMATION, IS_MAC, TRANSLATE_INDICATOR_TAG } from "./constants";
-import { restore, translateParams, getTranslateResult, translate, TranslateResult, detectTextsLanguages } from "./translateClient";
+import { restore, translateParams, getTranslateResult, rereadSingleSource, translate, TranslateResult, detectTextsLanguages } from "./translateClient";
 import { buildNoTranslateLanguageSet, isNoTranslateLanguage } from "./noTranslateLanguage";
 import {
     needsCompanionDetect,
@@ -67,7 +67,7 @@ import {
 import { compileSelectorList } from "@/main/siteRules/selectors";
 import { EMPTY_CANDIDATES, EMPTY_COMPILED, type CompiledSiteRules, type SiteRuleCandidates } from "@/main/siteRules/types";
 import { isEditable, isNotMarkElement, isNotTranslateElement, isOwnNoTranslateElement, isTranslateIndicator } from "@/main/dom/predicates";
-import { getTextNodesAndText, getTextNodesAndTextOfNodes, isContainsValidTextElement, removeDuoClassAndAttribute, removeTextNodes } from "@/main/dom/textNodes";
+import { comparableText, getTextNodesAndText, getTextNodesAndTextOfNodes, isContainsValidTextElement, removeDuoClassAndAttribute, removeTextNodes } from "@/main/dom/textNodes";
 import {
     allParagraphs,
     clearParagraphMarks,
@@ -109,6 +109,7 @@ import { BUILTIN_AI_MODEL_DOWNLOADING, type BuiltinAiDownloadProgress } from "@/
 import { directChildOf, isOwnUnitOutput, nodesInRange, rangeContains, resolveCandidateAtPoint, siblingSkippingIndicators, unitRangeOf } from "@/main/dom/unitHit";
 import { createSettleTracker } from "@/main/dom/settle";
 import { matchRecord, planUnit as planUnitCoverage, type RecordMatch } from "@/main/dom/unitCoverage";
+import { createRunLocator, driftBetween, snapshotRun, textsWrittenSince, type RunSnapshot } from "@/main/dom/runSnapshot";
 import {
     buildSentenceRanges,
     clearSentenceHighlight,
@@ -2712,10 +2713,15 @@ export async function content() {
      * their run exactly but were translated from fewer words.
      */
     function queueRewriteRepair(container: UnitContainer, texts: Text[]) {
-        let written = rewrittenText.get(container)
-        if (!written) rewrittenText.set(container, written = new Map())
-        for (const text of texts) written.set(text, text.data)
         settle.note(container, performance.now())
+        queueRewrittenText(container, new Map(texts.map(text => [text, text.data])))
+    }
+
+    /** The same for a change the settle gate already knows about: what the page wrote, per text node. */
+    function queueRewrittenText(container: UnitContainer, page: Map<Text, string>) {
+        const written = rewrittenText.get(container)
+        if (written) page.forEach((data, text) => written.set(text, data))
+        else rewrittenText.set(container, page)
         pendingMarkRoots.add(container)
         scheduleMutationProcess()
     }
@@ -2815,14 +2821,6 @@ export async function content() {
         // `skip`: the new words are what the page wrote in place, as far as
         // the pipeline is concerned.
         if (grown && duoTranslatedElementMap.has(container)) queueRewriteRepair(container, grown)
-    }
-
-    /**
-     * Text as far as "is this the same sentence" goes: whitespace runs the
-     * page may have reshuffled between inline nodes do not count.
-     */
-    function comparableText(text: string): string {
-        return text.replace(/\s+/g, " ").trim()
     }
 
     /**
@@ -4614,6 +4612,30 @@ export async function content() {
         void translateUnits(fresh, undefined, errorScope, replacements)
     }
 
+    /**
+     * Translate again the runs whose answer had to be discarded because the
+     * page changed them while the request was out (settleOnCurrentRun).
+     *
+     * A page translation simply sends the paragraph round once more as a
+     * mutation root. A paragraph the user asked for by hand cannot take that
+     * way: with page translation off nothing on it starts a translation (it
+     * only repairs existing ones), and with it on the language filter has a say
+     * the gesture is exempt from. It would stay untranslated without a word, so
+     * those runs are sent again from here, once the page is done writing them.
+     */
+    function retranslateDiscarded(units: TranslationUnit[], errorScope: ERROR_SCOPE_VALUE, signal: AbortSignal) {
+        if (units.length === 0 || signal.aborted || !domObserved) return
+        if (translateStatus && errorScope === ERROR_SCOPE.PAGE_TRANSLATE) {
+            for (const unit of units) pendingMarkRoots.add(unit.container)
+            scheduleMutationProcess()
+            return
+        }
+        const now = performance.now()
+        const wait = Math.max(...units.map(unit => settle.delay(unit.container, now)))
+        if (wait > 0) window.setTimeout(() => retranslateDiscarded(units, errorScope, signal), wait)
+        else retryTranslateUnits(units, errorScope)
+    }
+
     /** A unit's source text, as the language filter reads it. */
     function unitSourceText(unit: TranslationUnit): string {
         return getTextNodesAndTextOfNodes(unit.nodes).text
@@ -4782,6 +4804,14 @@ export async function content() {
             successors: new Map(),
             double: viewStrategyCopy == VIEW_STRATEGY.DOUBLE,
         }
+        // Units whose answer was thrown away because the page changed them.
+        const discarded: TranslationUnit[] = []
+        // Created here when nobody has: a page translated automatically on load
+        // never went through translateAction, and "show original" pressed while
+        // its first requests were out had nothing to abort — the answers landed
+        // after the restore and translated the page again.
+        controller ??= new AbortController()
+        const signal = controller.signal
         let indicator: TranslateIndicatorSession | null = null
         // Set when the batch failed and the indicator now owns its markers, so
         // the `finally` below does not take them straight back down again.
@@ -4846,16 +4876,23 @@ export async function content() {
             // change the run while the request is out, and the record has to
             // describe what the translation is OF.
             const sourceAtRequest = new Map<TranslationUnit, string>()
-            if (viewStrategyCopy == VIEW_STRATEGY.DOUBLE) {
-                for (const unit of units) sourceAtRequest.set(unit, comparableText(getTextNodesAndTextOfNodes(unit.nodes).text))
+            // The run each answer is OF. The page owns these nodes and may
+            // split, rebuild or extend them while the request is out, so no
+            // answer is written before asking what its run is now — see
+            // settleOnCurrentRun.
+            const runAtRequest = new Map<TranslationUnit, RunSnapshot>()
+            for (const unit of units) {
+                const run = snapshotRun(unit.nodes)
+                runAtRequest.set(unit, run)
+                if (flight.double) sourceAtRequest.set(unit, run.words)
             }
             let translateResults: Awaited<ReturnType<typeof getTranslateResult>>
             let companionLangs: string[]
             try {
                 [translateResults, companionLangs] = await Promise.all([
-                    getTranslateResult(service, units, targetLanguage, viewStrategyCopy, controller?.signal, sourceTextOf),
+                    getTranslateResult(service, units, targetLanguage, viewStrategyCopy, signal, sourceTextOf),
                     companionUnits.length > 0
-                        ? detectTextsLanguages(companionUnits.map(unitSourceText), controller?.signal)
+                        ? detectTextsLanguages(companionUnits.map(unitSourceText), signal)
                         : Promise.resolve<string[]>([]),
                 ])
             } finally {
@@ -4948,12 +4985,75 @@ export async function content() {
             }
 
             // remove the unit whose language is same as targetLanguage
-            for (let i = translateResults.length - 1; i >= 0; i--) {
-                let result = translateResults[i]
-                if (result.sourceLang == targetLanguage && result.score >= 0.7) {
-                    translateResults.splice(i, 1)
-                    continue
+            translateResults = translateResults.filter(r => !(r.sourceLang == targetLanguage && r.score >= 0.7))
+
+            // Point every answer at its run as it stands now, and discard the
+            // ones that have no place to go.
+            //
+            // DOUBLE only needs to know where the run ends, so an answer is
+            // kept as long as the run can be recognized. When its words have
+            // moved on, the answer goes up all the same and is replaced once a
+            // fresh one is in (`outdated`) — what happens to any translation
+            // whose source the page edits, and what keeps a paragraph with a
+            // running counter in it translated at all.
+            //
+            // SINGLE writes into the very nodes the answer was read from, so a
+            // run built of other nodes voids it, and the paragraph is
+            // translated again from what the page made of it. Text that changed
+            // inside unchanged elements still has its slots, and is treated
+            // like DOUBLE's: a countdown ticks during every request there will
+            // ever be, and voiding each answer would leave its paragraph
+            // untranslated for good. Except text that only got longer — that is
+            // a streamed paragraph, which comes to an end, and writing a
+            // half-sentence over it would only flicker.
+            const outdated = new Map<UnitContainer, Map<Text, string>>()
+            const locateRun = createRunLocator()
+            const settleOnCurrentRun = (result: TranslateResult): boolean => {
+                const unit = result.unit
+                const before = unit && runAtRequest.get(unit)
+                // No snapshot: followCopies matched it against the live DOM.
+                if (!unit || !before || !unit.container.isConnected) return true
+                const current = locateRun(unit.container, before)
+                if (!current) {
+                    discarded.push(unit)
+                    return false
                 }
+                const reworded = current.run.words !== before.words
+                const grew = reworded && current.run.words.startsWith(before.words)
+                let written = current.run.texts
+                if (!flight.double) {
+                    const drift = driftBetween(before, current.run)
+                    if (drift !== "none") {
+                        // What the page wrote is source text, whatever we once
+                        // recorded for that node.
+                        written = textsWrittenSince(before, current.run)
+                        const pageText = new Set(written)
+                        const recorded = sourceTextOf
+                        const resolve = recorded && ((node: Text) => pageText.has(node) ? undefined : recorded(node))
+                        if (drift === "shape" || grew || !rereadSingleSource(result, current.unit, service, resolve)) {
+                            discarded.push(current.unit)
+                            return false
+                        }
+                        sourceTextOf = resolve
+                    }
+                    // The run's neighbours may have been swapped out even if
+                    // the run was not, and the write-back is bounded by them.
+                    result.unitRange = unitRangeOf(current.unit)
+                }
+                if (reworded) {
+                    const page = outdated.get(unit.container) ?? new Map<Text, string>()
+                    for (const text of written) page.set(text, text.data)
+                    outdated.set(unit.container, page)
+                }
+                const source = sourceAtRequest.get(unit)
+                if (source !== undefined) sourceAtRequest.set(current.unit, source)
+                const replacement = replacements?.get(unit)
+                if (replacement) replacements!.set(current.unit, replacement)
+                result.unit = current.unit
+                return true
+            }
+            translateResults = translateResults.filter(settleOnCurrentRun)
+            for (const result of translateResults) {
                 result.textNodes?.forEach(text => {
                     ignoreElements.push(text)
                     ignoreMutationElements.add(text)
@@ -5140,6 +5240,10 @@ export async function content() {
             for (const [copy, texts] of grownCopies) {
                 if (duoTranslatedElementMap.has(copy)) queueRewriteRepair(copy, texts)
             }
+            // Written, but of words the page has replaced since.
+            for (const [container, page] of outdated) {
+                if (translatedContainers.has(container)) queueRewrittenText(container, page)
+            }
 
             translatedContainers.forEach((element) => {
                 paragraphElementMap.set(element, ELEMENT_STATUS.TRANSLATED)
@@ -5202,14 +5306,21 @@ export async function content() {
                 // It still needs translating, and nothing else will hand it
                 // over: the scan already did, while it was pending. First, as
                 // the loop below would otherwise settle it for good.
+                const rearmed = new Set<UnitContainer>()
                 for (const copy of flight.successors.values()) {
                     if (paragraphElementMap.get(copy) !== ELEMENT_STATUS.PENDING) continue
+                    rearmed.add(copy)
                     paragraphElementMap.set(copy, ELEMENT_STATUS.ORIGINAL)
                     unobserveContainer(intersectionObserver, copy)
                     if (translateStatus && copy.isConnected) observeContainer(intersectionObserver, copy)
                 }
                 for (const container of batchContainers) {
-                    if (paragraphElementMap.get(container) !== ELEMENT_STATUS.PENDING) continue
+                    // ORIGINAL counts as well: a scan that came by while the
+                    // request was out has already re-armed the container, on an
+                    // element that is still observed.
+                    const status = paragraphElementMap.get(container)
+                    if (rearmed.has(container)) continue
+                    if (status !== ELEMENT_STATUS.PENDING && status !== ELEMENT_STATUS.ORIGINAL) continue
                     paragraphElementMap.set(container, ELEMENT_STATUS.ORIGINAL)
                     unobserveContainer(intersectionObserver, container)
                 }
@@ -5222,6 +5333,7 @@ export async function content() {
                 }
                 // What the page did while the request was out.
                 releaseHeldRoots()
+                retranslateDiscarded(discarded, errorScope, signal)
             })
         }
     }

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Duo Translator e2e — edits while a request is out</title>
+</head>
+<body>
+    <h1>Edited while in flight fixture</h1>
+    <!-- Translated on load: the sync point that the content script is up. -->
+    <p id="ready">The outer page was scanned once this has a translation.</p>
+    <!-- Translated by a pointer gesture. Static, so that the first scan has
+         marked it: a mark is invisible from the page, there is nothing to wait on. -->
+    <p id="byhand">Translated by hand: the old wording.</p>
+    <!-- The specs insert paragraphs here, hold their requests, and edit them the
+         way a highlighter, an annotation userscript or a framework would. -->
+    <article id="host"></article>
+    <!-- The same, inside an open shadow root and inside a sub-frame. -->
+    <div id="shadow-host"></div>
+    <iframe src="/streaming.html" title="child" width="600" height="200"></iframe>
+    <script>
+        document.getElementById('shadow-host').attachShadow({ mode: 'open' }).innerHTML =
+            '<article id="shadow-article"><p>Paragraph rendered by a component.</p></article>';
+    </script>
+</body>
+</html>

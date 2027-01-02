@@ -19,6 +19,13 @@ import { isFormulaElement, isTranslateIndicator } from "@/main/dom/predicates";
 // because it is part of TranslateResult's shape.
 export type { UnitContainer, UnitRange } from "@/main/dom/segments";
 
+/** Where a node of a unit stood when its source was read and, for a text node, that source. */
+export interface SourceNode {
+    node: ChildNode;
+    parent: Node;
+    text?: string;
+}
+
 export class TranslateResult {
     translatedMappedHtmlText: string; // translated innerHtml of the mapped tag element, for example <b0>translated text</b0>, or <a i=0>translated text</a>(google translate)
     sourceLang: string;
@@ -29,6 +36,8 @@ export class TranslateResult {
     // First entry is the unit container itself (which may be a ShadowRoot),
     // then the child elements of it that carry a <bN> mapping tag.
     originalSliceElements?: UnitContainer[];
+    /** SINGLE only: the unit's nodes as they were read, in document order — what a restore goes by. */
+    sourceLayout?: SourceNode[];
     rawMappedHtmlText?: string; // original innerHtml of the mapped tag element, for example <b0>original text</b0>
     translatedHtmlText?: string; // translated innerHtml of the original tag element, for example <p class="x" id="y">translated text</p>
     targetLang?: string;
@@ -115,8 +124,10 @@ class PreProcessResult {
     textIndexMap: Map<number, number>
     /** Opaque atoms in document order. */
     atoms: OpaqueAtom[];
+    /** Every node read, in document order. See TranslateResult.sourceLayout. */
+    layout: SourceNode[];
 
-    constructor(elements: UnitContainer[], mappedHtmlText: string, textNodes: Text[], sourceTexts: string[], text: string, totalTextNodesLength: number, textIndexMap: Map<number, number>, atoms: OpaqueAtom[] = []) {
+    constructor(elements: UnitContainer[], mappedHtmlText: string, textNodes: Text[], sourceTexts: string[], text: string, totalTextNodesLength: number, textIndexMap: Map<number, number>, atoms: OpaqueAtom[] = [], layout: SourceNode[] = []) {
         this.elements = elements;
         this.mappedHtmlText = mappedHtmlText;
         this.textNodes = textNodes;
@@ -125,6 +136,7 @@ class PreProcessResult {
         this.totalTextNodesLength = totalTextNodesLength;
         this.textIndexMap = textIndexMap
         this.atoms = atoms
+        this.layout = layout
     }
 }
 
@@ -146,6 +158,7 @@ export function getElementPreProcessResult(element: UnitContainer, viewStrategy:
     const textNodes: Text[] = [];
     const sourceTexts: string[] = [];
     const atoms: OpaqueAtom[] = [];
+    const layout: SourceNode[] = [];
     // Default (whole element) keeps the legacy byte-identical serialization;
     // a caller passing a unit's node list scopes everything to that unit.
     const rootNodes: ChildNode[] = nodes ?? Array.from(element.childNodes);
@@ -199,6 +212,7 @@ export function getElementPreProcessResult(element: UnitContainer, viewStrategy:
         if (isTranslateIndicator(node)) return;
         if (node.nodeType === Node.ELEMENT_NODE) {
             const ele = node as HTMLElement;
+            layout.push({ node: ele, parent: ele.parentNode! });
             // A rendered formula goes out as ONE empty placeholder and its
             // subtree is never read: no glyph text reaches the provider, no
             // text node of it is collected (so nothing overwrites or clears it),
@@ -242,6 +256,7 @@ export function getElementPreProcessResult(element: UnitContainer, viewStrategy:
             text += content;
             textNodes.push(textNode);
             sourceTexts.push(content);
+            layout.push({ node: textNode, parent: textNode.parentNode!, text: content });
             textIndexMap.set(textIndex, index)
             textIndex++
             if (isSon) {
@@ -258,7 +273,7 @@ export function getElementPreProcessResult(element: UnitContainer, viewStrategy:
     if (viewStrategy === VIEW_STRATEGY.DOUBLE) {
         removeChildren.forEach(child => child.parentNode?.removeChild(child))
     }
-    return { elements, mappedHtmlText: processParent.innerHTML, textNodes: textNodes, sourceTexts, totalTextNodesLength, text, textIndexMap, atoms };
+    return { elements, mappedHtmlText: processParent.innerHTML, textNodes: textNodes, sourceTexts, totalTextNodesLength, text, textIndexMap, atoms, layout };
 }
 
 export function updateTranslateElementContent(rawTranslatedHtml: string, originalElements: UnitContainer[], range?: UnitRange) {
@@ -476,23 +491,54 @@ export async function getTranslateResult(
         // Echoed translation (same as source) — nothing to change, drop it.
         if (pending.text === result.translatedMappedHtmlText) continue;
         result.unit = pending.unit;
-        result.originalSliceElements = pending.pre.elements
-        result.rawMappedHtmlText = pending.pre.mappedHtmlText;
-        result.rawTextLength = pending.pre.totalTextNodesLength;
-        result.rawText = pending.pre.text
-        if (service === TRANSLATE_SERVICE.GOOGLE) {
-            result.textIndexMap = pending.pre.textIndexMap
-            result.atoms = pending.pre.atoms
-        }
+        attachSource(result, pending.pre, service);
         if (viewStrategy === VIEW_STRATEGY.DOUBLE) {
             result.translatedCopyElement = pending.copy;
         } else {
             result.unitRange = pending.range;
         }
-        result.textNodes = pending.pre.textNodes
         out.push(result);
     }
     return out;
+}
+
+/** Tie a provider's answer to the nodes it is written back into. */
+function attachSource(result: TranslateResult, pre: PreProcessResult, service: string) {
+    result.originalSliceElements = pre.elements
+    result.sourceLayout = pre.layout
+    result.rawMappedHtmlText = pre.mappedHtmlText;
+    result.rawTextLength = pre.totalTextNodesLength;
+    result.rawText = pre.text
+    if (service === TRANSLATE_SERVICE.GOOGLE) {
+        result.textIndexMap = pre.textIndexMap
+        result.atoms = pre.atoms
+    }
+    result.textNodes = pre.textNodes
+}
+
+/**
+ * SINGLE: point an answer at the text nodes its run holds NOW, for a run whose
+ * elements are the ones it was read from but whose text the page has changed
+ * since. What the page says now also becomes the source a restore replays.
+ *
+ * False, with nothing touched, when the run no longer offers the same slots —
+ * a text node the page emptied is not collected, and every slot after it would
+ * receive its neighbour's translation.
+ */
+export function rereadSingleSource(
+    result: TranslateResult,
+    unit: TranslationUnit,
+    service: string,
+    sourceTextOf?: SourceTextResolver,
+): boolean {
+    const pre = getElementPreProcessResult(
+        unit.container, VIEW_STRATEGY.SINGLE, unit.wholeElement ? undefined : unit.nodes, sourceTextOf);
+    const elements = result.originalSliceElements
+    if (pre.textNodes.length !== result.textNodes?.length
+        || pre.elements.length !== elements?.length
+        || pre.elements.some((element, i) => element !== elements[i])) return false
+    attachSource(result, pre, service)
+    return true
 }
 
 /**
@@ -665,15 +711,66 @@ export async function translate(service: string, results: TranslateResult[]): Pr
     }
 }
 
-// replace the element content with the original text, use for SINGLE view strategy
+/**
+ * Put the original text back, use for SINGLE view strategy.
+ *
+ * Node by node, each to where it stood and to what it said when the source was
+ * read (SourceNode), because this may run long after the write-back and the
+ * page has been free to change the paragraph in the meantime. Whatever the page
+ * added stays where the page put it, and what the page took out stays out: a
+ * countdown swaps our text node for its own, and writing the old number back
+ * next to it would read "7398".
+ */
 export async function restore(results: TranslateResult[]): Promise<void> {
     for (const result of results) {
-        if (!result.rawMappedHtmlText) continue;
+        const container = result.originalSliceElements?.[0];
+        if (!result.sourceLayout || !container) continue;
+        // A text node gone while EMPTY was not taken out by the page's choice:
+        // the write-back needed fewer pieces than there were nodes, and
+        // normalize() drops the ones left over. Asked before clearing below.
+        const layout = result.sourceLayout.filter(({ node, text }) =>
+            container.contains(node) || (text !== undefined && node.textContent === ""));
         result.replacedTextNodes?.forEach(text => {
             text.textContent = ""
         })
-        updateTranslateElementContent(result.rawMappedHtmlText, result.originalSliceElements || [], result.unitRange);
+        const place = createPlacer(container, layout.map(({ node }) => node), result.unitRange?.end ?? null);
+        for (const { node, parent, text } of layout) {
+            if (!container.contains(parent)) continue;
+            if (text !== undefined) node.textContent = text;
+            place(parent, node);
+        }
     }
+}
+
+/**
+ * Arranges `own` nodes in the order they are handed over, per parent, without
+ * moving any other child: each one goes where the next own child of that parent
+ * is, or behind the last one placed.
+ */
+function createPlacer(container: UnitContainer, ownNodes: ChildNode[], rangeEnd: ChildNode | null) {
+    const own = new Set<Node>(ownNodes);
+    const nextOwn: Map<Node, ChildNode | null> = new Map();
+    const lastPlaced: Map<Node, ChildNode> = new Map();
+    const ownFrom = (node: ChildNode | null): ChildNode | null => {
+        while (node && !own.has(node)) node = node.nextSibling;
+        return node;
+    };
+    return (parent: Node, node: ChildNode) => {
+        if (!nextOwn.has(parent)) nextOwn.set(parent, ownFrom(parent.firstChild));
+        // Step whichever line it is waiting in past it before it moves.
+        const from = node.parentNode;
+        const inPlace = from === parent && nextOwn.get(parent) === node;
+        if (from && nextOwn.get(from) === node) nextOwn.set(from, ownFrom(node.nextSibling));
+        if (!inPlace) {
+            const next = nextOwn.get(parent);
+            const last = lastPlaced.get(parent);
+            // An anchor the page has invalidated degrades to an append.
+            const end = parent === container && rangeEnd?.parentNode === container ? rangeEnd : null;
+            if (next?.parentNode === parent) parent.insertBefore(node, next);
+            else parent.insertBefore(node, last?.parentNode === parent ? last.nextSibling : end);
+        }
+        lastPlaced.set(parent, node);
+    };
 }
 //#endregion
 

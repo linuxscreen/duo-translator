@@ -26,6 +26,7 @@ import {
     translate,
     restore,
     getElementPreProcessResult,
+    rereadSingleSource,
     updateTranslateElementContent,
 } from "@/main/translateClient";
 import { VIEW_STRATEGY } from "@/main/constants";
@@ -307,6 +308,113 @@ describe("SINGLE per-unit write-back and restore", () => {
         expect((div.firstChild as Text).textContent).toBe("first part");
         expect(div.firstChild!.nextSibling).toBe(ul);
         expect(div.lastChild!.textContent).toBe("second part");
+    });
+});
+
+describe("SINGLE restore of a paragraph the page has changed since", () => {
+    async function translated(html: string) {
+        registerFake((texts) => texts.map((t) => new TranslateResult(t.replace(/(^|>)([^<>]+)/g, "$1译:$2"), "en", 1)));
+        document.body.innerHTML = html;
+        const p = document.body.firstElementChild as HTMLElement;
+        const results = await getTranslateResult("fake", segmentParagraph(p).units, "zh-CN", VIEW_STRATEGY.SINGLE);
+        await translate("fake", results);
+        return { p, results };
+    }
+
+    it("puts the text back in front of what was added behind it", async () => {
+        const { p, results } = await translated("<p>First <b>sentence</b>.</p>");
+        p.insertAdjacentHTML("beforeend", "<i> Added.</i> And more.");
+        await restore(results);
+        expect(p.innerHTML).toBe("First <b>sentence</b>.<i> Added.</i> And more.");
+    });
+
+    it("leaves additions between and inside its nodes where they are", async () => {
+        const { p, results } = await translated("<p>First <b>sentence</b>.</p>");
+        p.querySelector("b")!.insertAdjacentHTML("beforebegin", "<i>new </i>");
+        p.querySelector("b")!.insertAdjacentHTML("beforeend", "<sup>1</sup>");
+        await restore(results);
+        expect(p.innerHTML).toBe("First <i>new </i><b>sentence<sup>1</sup></b>.");
+    });
+
+    it("does not bring back an element the page removed", async () => {
+        const { p, results } = await translated('<p>Press <img alt="old"> to go on.</p>');
+        p.querySelector("img")!.outerHTML = '<img alt="new">';
+        await restore(results);
+        expect(p.innerHTML).toBe('Press <img alt="new"> to go on.');
+    });
+
+    // A countdown rendered as `span.textContent = n`: our text node is gone and
+    // the page's own stands in its place.
+    it("does not put its text next to the text that replaced it", async () => {
+        const { p, results } = await translated("<p>Ends in <b>10</b> seconds.</p>");
+        p.querySelector("b")!.textContent = "9";
+        await restore(results);
+        expect(p.innerHTML).toBe("Ends in <b>9</b> seconds.");
+    });
+
+    it("keeps every other text in its own place when the page replaced the first one", async () => {
+        const { p, results } = await translated("<p>Ends in <b>10</b> seconds.</p>");
+        p.firstChild!.replaceWith("Closes in ");
+        await restore(results);
+        expect(p.innerHTML).toBe("Closes in <b>10</b> seconds.");
+    });
+
+    // The provider returned one piece for two adjacent text nodes, so the
+    // write-back left the second one empty — which normalize() throws away.
+    it("brings back a text node dropped while it was empty", async () => {
+        registerFake((texts) => texts.map((t) => new TranslateResult(`译:${t}`, "en", 1)));
+        const p = document.createElement("p");
+        p.append("First half, ", "second half.");
+        document.body.replaceChildren(p);
+        const results = await getTranslateResult("fake", segmentParagraph(p).units, "zh-CN", VIEW_STRATEGY.SINGLE);
+        await translate("fake", results);
+        expect(p.textContent).toBe("译:First half, second half.");
+        p.normalize();
+        await restore(results);
+        expect(p.textContent).toBe("First half, second half.");
+    });
+
+    it("still undoes a reordering the translation needed", async () => {
+        registerFake(() => [new TranslateResult("<b1>乙</b1>和<b0>甲</b0>", "en", 1)]);
+        document.body.innerHTML = "<p><b>A</b> and <i>B</i></p>";
+        const p = document.body.firstElementChild as HTMLElement;
+        const results = await getTranslateResult("fake", [p], "zh-CN", VIEW_STRATEGY.SINGLE);
+        await translate("fake", results);
+        expect(p.textContent).toBe("乙和甲");
+        p.append(" Added.");
+        await restore(results);
+        expect(p.textContent).toBe("A and B Added.");
+    });
+});
+
+describe("rereadSingleSource", () => {
+    async function answerFor(html: string) {
+        registerFake((texts) => texts.map((t) => new TranslateResult(t.replace(/(^|>)([^<>]+)/g, "$1译:$2"), "en", 1)));
+        document.body.innerHTML = html;
+        const p = document.body.firstElementChild as HTMLElement;
+        const [result] = await getTranslateResult("fake", segmentParagraph(p).units, "zh-CN", VIEW_STRATEGY.SINGLE);
+        return { p, result };
+    }
+    const reread = (p: HTMLElement, result: TranslateResult) =>
+        rereadSingleSource(result, segmentParagraph(p).units[0], "fake");
+
+    it("writes into the text nodes the run holds now, and restores what the page says now", async () => {
+        const { p, result } = await answerFor("<p>Ends in <b>10</b> seconds.</p>");
+        p.querySelector("b")!.textContent = "9";
+        expect(reread(p, result)).toBe(true);
+        await translate("fake", [result]);
+        expect(p.innerHTML).toBe("译:Ends in <b>译:10</b>译: seconds.");
+        await restore([result]);
+        expect(p.innerHTML).toBe("Ends in <b>9</b> seconds.");
+    });
+
+    it("refuses a run that lost one of its slots, and leaves the answer alone", async () => {
+        const { p, result } = await answerFor("<p>Ends in <b>10</b> seconds.</p>");
+        const nodes = result.textNodes;
+        (p.querySelector("b")!.firstChild as Text).data = "";
+        expect(reread(p, result)).toBe(false);
+        expect(result.textNodes).toBe(nodes);
+        expect(result.rawMappedHtmlText).toBe("Ends in <b0>10</b0> seconds.");
     });
 });
 

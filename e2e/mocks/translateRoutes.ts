@@ -33,6 +33,12 @@ export interface TranslateRecorder {
      * that writes nothing. Pass `null` to stop.
      */
     echo(match: ((text: string) => boolean) | null): void;
+    /**
+     * Report the language of matching Google sources as this one instead of
+     * English. A source already in the target language gets no translation, but
+     * unlike an echo it is dropped only when the answer is about to be written.
+     */
+    detectAs(lang: string, match: (text: string) => boolean): void;
 }
 
 /**
@@ -46,6 +52,7 @@ export interface TranslateRecorder {
 export async function mockTranslateProviders(context: BrowserContext): Promise<TranslateRecorder> {
     let gate: Promise<void> | null = null;
     let echoes: ((text: string) => boolean) | null = null;
+    let langOf: (text: string) => string = () => 'en';
     const recorder: TranslateRecorder = {
         texts: [],
         requests: 0,
@@ -64,6 +71,9 @@ export async function mockTranslateProviders(context: BrowserContext): Promise<T
         echo(match) {
             echoes = match;
         },
+        detectAs(lang, match) {
+            langOf = (text) => match(text) ? lang : 'en';
+        },
     };
     const record = (texts: string[]) => {
         recorder.requests++;
@@ -81,7 +91,7 @@ export async function mockTranslateProviders(context: BrowserContext): Promise<T
         const translated = texts.map((t) => echoes?.(t)
             ? t
             : t.replace(/(<a i=\d+>)([^<>]+(<\/a>))/g, (_, sep, text) => `${sep}${ZH}${text}`));
-        const langs = texts.map(() => 'en');
+        const langs = texts.map(langOf);
         if (gate) await gate;
         await route.fulfill({
             status: 200,
