@@ -5,7 +5,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "chrome-devtools-mcp@latest",
+        "chrome-devtools-mcp@1.17.0",
         "--browser-url",
         "http://127.0.0.1:9222"
       ],
@@ -16,7 +16,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@mozilla/firefox-devtools-mcp-moz@latest",
+        "@mozilla/firefox-devtools-mcp-moz@0.10.7",
         "--enable-script",
         "--enable-privileged-context",
         "--start-url",
